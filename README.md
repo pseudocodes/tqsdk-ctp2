@@ -100,7 +100,7 @@ python -m pytest -q tests
 
 `scripts/check_wheel.py` 从安装包定位两个动态库并调用厂商的版本函数，不连接前置。离线端到端测试通过原版 TqApi、PyO3 和测试用 CTP 动态库验证报单、撤单、成交和持仓复查。此测试夹具在 macOS 和 Linux 使用 C++ 编译器及 Cargo 依赖中的 6.7.13 头文件。Windows 可运行相同的 wheel 加载检查。
 
-[GitHub Actions](.github/workflows/wheels.yml) 在拉取请求和 main 更新时构建并安装四个平台 wheel，同时验证源码包。受信任的 main 运行还会按上海时间尝试 SimNow 账户启动。只有显式发布 GitHub Release 且标签与包版本一致，才会进入 PyPI 发布。配置及运行状态见[打包与发布说明](scripts/PACKAGING.md)。
+[构建工作流](.github/workflows/build.yml) 为四个平台各构建一个 wheel，并在每个平台用标准 CPython 3.9–3.14 逐版安装和加载测试。main 运行另做一次 SimNow 启动检查。[发布工作流](.github/workflows/publish.yml) 在发布 GitHub Release 时复用同一提交的已验证产物。配置及演练方法见[打包与发布说明](scripts/PACKAGING.md)。
 
 [SimNow 持仓示例](examples/simnow.py) 默认只读，账户凭据从环境变量读取。[SimNow 交易验收脚本](examples/simnow_orders.py) 只有在显式传入 `--execute` 后才会下模拟单。打包测试无需运行此脚本。
 

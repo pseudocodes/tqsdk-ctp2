@@ -16,7 +16,7 @@ Windows 虚拟环境的解释器通常是 `.venv/Scripts/python.exe`。可重复
 
 ## GitHub Actions 构建
 
-拉取请求、推送到 main、手动运行及发布 GitHub Release 都会构建四个 CPython 3.9+ ABI3 wheel 和一个源码包。每个 wheel 在相应系统上用 Python 3.12 和 3.9 安装并加载交易库、行情库。Linux 的 glibc 基线为 2.17。另一个作业从源码包安装并检查加载。完整产物集通过元数据、平台和厂商文件校验后保存为 `verified-distributions`。
+拉取请求、推送到 main 和手动运行触发 `build.yml`。每个平台编译一个 CPython ABI3 wheel。四个平台分别在标准 CPython 3.9、3.10、3.11、3.12、3.13、3.14 上安装同一个平台 wheel，构造账户并读取交易库和行情库的版本。24 组兼容性测试均不登录。Linux 的 glibc 基线为 2.17。另一个作业从源码包安装并检查加载。所有组合和源码包测试通过后，五个文件才会保存为 `verified-distributions`。
 
 ## SimNow 启动检查
 
@@ -39,6 +39,8 @@ Windows 虚拟环境的解释器通常是 `.venv/Scripts/python.exe`。可重复
 
 ## 发布到 PyPI
 
-首次发布前，在 PyPI 以项目所有者身份创建 [Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。项目名为 `tqsdk-ctp2`，GitHub owner 为 `pseudocodes`，仓库为 `tqsdk-ctp2`，workflow 文件名为 `wheels.yml`，environment 为 `pypi`。仓库的 `pypi` 环境仅允许 `v*` 标签部署。无需在 GitHub 保存 PyPI API token。
+首次发布前，在 PyPI 以项目所有者身份创建 [Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。项目名为 `tqsdk-ctp2`，GitHub owner 为 `pseudocodes`，仓库为 `tqsdk-ctp2`，workflow 文件名为 `publish.yml`，environment 为 `pypi`。仓库的 `pypi` 环境仅允许 `v*` 标签部署。无需在 GitHub 保存 PyPI API token。
 
-在 Cargo.toml 中设置拟发布版本，更新 Cargo.lock 并合并，确认构建测试通过，再为同一提交创建并发布 GitHub Release。标签使用 Python 包版本，例如版本 `0.1.0` 对应 `v0.1.0`。草稿、单独推送标签、普通提交或手动运行均不上传 PyPI。发布事件会重新构建和测试该标签的五个文件，只有标签和完整产物匹配后，发布作业才用短期 OIDC 凭据上传同一份已验证的文件。公开发布前还需确认项目许可和厂商库的再分发条件。
+在 Cargo.toml 中设置拟发布版本，更新 Cargo.lock 并合并，确认构建测试通过，再为同一提交创建并发布 GitHub Release。标签使用 Python 包版本，例如版本 `0.1.0` 对应 `v0.1.0`。草稿、单独推送标签、普通提交或手动运行均不上传 PyPI。发布工作流按标签指向的完整提交 SHA 查找本仓库 main 成功构建的 `verified-distributions`，核对标签、包版本和全部文件，再以相同的不可变 artifact ID 交给 PyPI 作业。缺失或过期时，先重新运行该提交的 main 构建，再重试发布流程。
+
+演练时，在 Actions → Publish verified packages → Run workflow 选择 main，输入预期的版本标签（例如 `v0.1.0.dev0`）。演练会验证同一提交的构建产物，跳过 PyPI 上传。首次公开发布前需确认项目许可和厂商库的再分发条件。

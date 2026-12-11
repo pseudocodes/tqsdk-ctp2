@@ -4,11 +4,14 @@ from importlib import metadata
 from pathlib import Path
 import sys
 
-from tqsdk_ctp2 import default_library
+from tqsdk_ctp2 import TqCtp2, default_library
 from tqsdk_ctp2 import _native
 
 
 def check():
+    account = TqCtp2("offline", "offline", "9999", "tcp://offline:1", "test", "test")
+    if account.native_status["phase"] != "configured":
+        raise RuntimeError("could not construct a TqCtp2 account offline")
     dist = metadata.distribution("tqsdk-ctp2")
     bundled = dist.locate_file("tqsdk_ctp2/_vendor/6.7.13").resolve()
     if not Path(_native.__file__).resolve().is_relative_to(bundled.parents[1]):
