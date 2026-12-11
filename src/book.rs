@@ -61,7 +61,7 @@ pub struct Book {
     trades: BTreeMap<String, Value>,
     aliases: HashMap<String, String>,
     sys_alias: HashMap<(String, String), String>,
-    fill_totals: HashMap<(String, String), i64>,
+    fill_totals: HashMap<(String, String, String), i64>,
     pub requests: HashMap<i32, (String, bool)>,
     pub cancel_pending: HashSet<String>,
     observed: BTreeMap<LotKey, (i64, i64)>,
@@ -95,7 +95,8 @@ impl Book {
         let r = self.max_ref.to_string();
         let row = json!({"id":id,"front":self.front,"session":self.session,"reference":r,"sys_id":"","exchange":p["exchange_id"],
           "instrument":p["instrument_id"],"direction":if s(p,"direction")=="BUY"{"0"}else{"1"},"offset":match s(p,"offset"){"OPEN"=>"0","CLOSETODAY"=>"3",_=>"1"},
-          "volume":p["volume"],"traded":0,"status":"a","price":p["limit_price"],"price_type":"2",
+          "volume":p["volume"],"traded":0,"status":"a","price":p["limit_price"],"price_type":match s(p,"price_type"){"ANY"=>"1","BEST"=>"3","FIVELEVEL"=>"G",_=>"2"},
+          "offset2":match s(p,"offset_leg2"){"OPEN"=>"0","CLOSE"=>"1","CLOSETODAY"=>"3",_=>""},"swap":p["is_swap_order"]==true,
           "time_condition":if s(p,"time_condition")=="IOC"{"1"}else{"3"},"volume_condition":if s(p,"volume_condition")=="ALL"{"3"}else{"1"},
           "date":"","time":"","msg":"pending submission"});
         self.aliases.insert(native_key(&row), id.to_owned());
@@ -138,8 +139,16 @@ impl Book {
             }
             row["traded"] = json!(n(old, "traded").max(n(&row, "traded")));
         }
-        row["traded"] =
-            json!(n(&row, "traded").max(*self.fill_totals.get(&sys(&row)).unwrap_or(&0)));
+        row["traded"] = json!(n(&row, "traded").max(
+            *self
+                .fill_totals
+                .get(&(
+                    s(&row, "exchange").into(),
+                    s(&row, "sys_id").into(),
+                    s(&row, "instrument").into()
+                ))
+                .unwrap_or(&0)
+        ));
         if n(&row, "traded") > n(&row, "volume") {
             return Err("order fills exceed original quantity".into());
         }
@@ -216,7 +225,7 @@ impl Book {
             "1" => false,
             _ => return Err("unsupported trade direction".into()),
         };
-        if apply {
+        if apply && !s(&t, "instrument").contains('&') {
             let lot = self
                 .live
                 .entry(key(&t, if open { buy } else { !buy }))
@@ -246,12 +255,16 @@ impl Book {
         }
         let sys = sys(&t);
         if !sys.1.is_empty() {
-            let sum = self.fill_totals.entry(sys.clone()).or_default();
+            let sum = self
+                .fill_totals
+                .entry((sys.0.clone(), sys.1.clone(), s(&t, "instrument").into()))
+                .or_default();
             *sum += qty;
             if let Some(o) = self
                 .sys_alias
                 .get(&sys)
                 .and_then(|id| self.orders.get_mut(id))
+                .filter(|o| s(o, "instrument") == s(&t, "instrument"))
             {
                 let total = (*sum).max(n(o, "traded"));
                 if total > n(o, "volume") {

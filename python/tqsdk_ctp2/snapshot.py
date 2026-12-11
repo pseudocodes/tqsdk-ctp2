@@ -76,11 +76,12 @@ def snapshot(data):
         orders[key]={"order_id":key,"exchange_order_id":sysid,"exchange_id":r["exchange"],
                      "instrument_id":r["instrument"],"direction":"BUY" if r["direction"]=="0" else "SELL",
                      "offset":OFFSETS.get(r["offset"],""),"volume_orign":r["volume"],
+                     "offset_leg2":OFFSETS.get(r.get("offset2"),""), "is_swap_order":bool(r.get("swap", False)),
                      "volume_left":r["volume"]-r["traded"],"status":status,"last_msg":r["msg"],
                      "price_type":{"1":"ANY","2":"LIMIT","3":"BEST","G":"FIVELEVEL"}.get(r["price_type"],""),
                      "time_condition":{"1":"IOC","2":"GFS","3":"GFD","4":"GTD","5":"GTC","6":"GFA"}.get(r["time_condition"],""),
                      "volume_condition":{"1":"ANY","2":"MIN","3":"ALL"}.get(r["volume_condition"],""),
-                     "insert_date_time":timestamp(r["date"],r["time"]),"limit_price":amount(r,"price")}
+                     "insert_date_time":timestamp(r["date"],r["time"]),"limit_price":amount(r,"price") if r["price_type"] == "2" else NAN}
         if status=="ALIVE":wanted.add(r["exchange"]+"."+r["instrument"])
     for r in data["trades"]:
         exchange=r["exchange"]

@@ -100,3 +100,32 @@ fn persistent_query_discrepancies_are_visible_without_replacing_live_quantities(
     assert!(!b.audit(true));
     assert!(b.blocked.is_empty());
 }
+
+#[test]
+fn two_spread_legs_do_not_count_as_two_parent_lots() {
+    let mut b = book();
+    b.refresh(rows(vec![], vec![], vec![])).unwrap();
+    // Each leg can carry the same exchange order id and trade id.
+    let mut left = fill("F", 1, "0");
+    let mut right = left.clone();
+    right["instrument"] = json!("rb2705");
+    right["direction"] = json!("1");
+    b.trade(left.clone(), true).unwrap();
+    let mut parent = order("24", 0, "3");
+    parent["instrument"] = json!("SP rb2701&rb2705");
+    parent["volume"] = json!(1);
+    b.order(parent.clone(), false).unwrap();
+    b.trade(right.clone(), true).unwrap();
+    assert!(!b.trade(right, true).unwrap());
+    assert_eq!(b.publish()["orders"][0]["traded"], 0);
+    parent["traded"] = json!(1);
+    parent["status"] = json!("0");
+    b.order(parent, false).unwrap();
+    left["instrument"] = json!("SP rb2701&rb2705");
+    b.trade(left, true).unwrap();
+    let snapshot = b.publish();
+    assert_eq!(snapshot["orders"][0]["traded"], 1);
+    assert_eq!(snapshot["live"]["SHFE.rb2701"], json!([1, 0, 0, 0]));
+    assert_eq!(snapshot["live"]["SHFE.rb2705"], json!([0, 0, 1, 0]));
+    assert!(snapshot["live"].get("SHFE.SP rb2701&rb2705").is_none());
+}

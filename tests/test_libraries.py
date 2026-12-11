@@ -23,3 +23,32 @@ def test_missing_library_and_unknown_kind(tmp_path, monkeypatch):
         default_library()
     with pytest.raises(ValueError, match="kind"):
         default_library("unknown")
+
+
+@pytest.mark.parametrize(("md", "ctp"), [
+    ("SHFE.au2610-au2704", "SHFE.SP au2610&au2704"),
+    ("SHFE.cu2609-al2609", "SHFE.SPC cu2609&al2609"),
+    ("INE.sc2609-sc2610", "INE.SP sc2609&sc2610"),
+    ("DCE.SP m2701&m2705", "DCE.SP m2701&m2705"),
+    ("CZCE.SPD SR609&SR701", "CZCE.SPD SR609&SR701"),
+    ("SHFE.cu2609", "SHFE.cu2609"),
+    ("SHFE.au-au", "SHFE.au-au"),  # product filters are not dated contracts
+])
+def test_spread_symbol_spellings(md, ctp):
+    from tqsdk_ctp2 import ctp_symbol, md_symbol
+    assert ctp_symbol(md) == ctp_symbol(ctp) == ctp
+    assert md_symbol(ctp) == md
+
+
+def test_native_account_uses_its_own_front():
+    from tqsdk import TqAccount
+    from tqsdk_ctp2 import TqCtp2
+    args = ("offline", "example", "9999", "tcp://offline:1", "app", "code")
+    account = TqCtp2(*args)
+    assert isinstance(account, TqAccount)
+    assert account._connect_td(None, 0) is None
+    account._update_otg_info(None)
+    assert account._otg_capabilities["shfe_ine_combination"]
+    assert account._account_auth == {"feature": None, "account_id": None, "auto_add": False}
+    with pytest.raises(ValueError, match="ASCII"):
+        TqCtp2(*args, user_product_info="中文")

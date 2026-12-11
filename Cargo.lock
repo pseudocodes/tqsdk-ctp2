@@ -489,6 +489,7 @@ version = "0.1.0-dev.0"
 dependencies = [
  "crossbeam-channel",
  "ctp2rs",
+ "encoding_rs",
  "pyo3",
  "serde_json",
  "tempfile",

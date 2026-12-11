@@ -1,8 +1,13 @@
 mod book;
 mod gateway;
+mod margin;
+mod orders;
+mod queries;
+mod query_rows;
 mod state;
 
 use crossbeam_channel::{Receiver, Sender};
+use ctp2rs::v1alpha1::TThostFtdcProductInfoType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::{json, Value};
@@ -20,9 +25,24 @@ pub struct Config {
     pub password: String,
     pub app: String,
     pub code: String,
+    pub user_product_info: TThostFtdcProductInfoType,
     pub library: PathBuf,
     pub production: bool,
     pub timeout: Duration,
+}
+
+/// ASCII product identifier. The CTP field includes its terminating NUL.
+fn product_info(value: &str) -> Result<TThostFtdcProductInfoType, &'static str> {
+    let value = value.split('\0').next().unwrap_or_default();
+    if !value.is_ascii() {
+        return Err("user_product_info must be ASCII");
+    }
+    let mut field = TThostFtdcProductInfoType::default();
+    let capacity = field.len() - 1;
+    for (dest, byte) in field[..capacity].iter_mut().zip(value.bytes()) {
+        *dest = byte as _;
+    }
+    Ok(field)
 }
 
 #[pyclass]
@@ -36,6 +56,7 @@ struct NativeSession {
 #[pymethods]
 impl NativeSession {
     #[new]
+    #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info=""))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         front: String,
@@ -47,6 +68,7 @@ impl NativeSession {
         library: String,
         production: bool,
         timeout: f64,
+        user_product_info: &str,
     ) -> PyResult<Self> {
         for (value, cap) in [
             (&user, 12),
@@ -74,6 +96,7 @@ impl NativeSession {
             password,
             app,
             code,
+            user_product_info: product_info(user_product_info).map_err(PyValueError::new_err)?,
             library: PathBuf::from(library),
             production,
             timeout: Duration::from_secs_f64(timeout),
@@ -117,6 +140,39 @@ impl NativeSession {
             PyRuntimeError::new_err("native command queue unavailable; command not sent")
         })
     }
+    fn query_margin_rates(&self, token: u64, exchange: &str, instrument: &str) -> PyResult<()> {
+        if !crate::margin::valid_contract(exchange, instrument) {
+            return Err(PyValueError::new_err(
+                "expected an exchange-qualified futures contract",
+            ));
+        }
+        self.commands.try_send(json!({"aid":"qry_margin_rate","token":token,"exchange":exchange,"instrument":instrument}))
+            .map_err(|_|PyRuntimeError::new_err("native query queue unavailable"))
+    }
+    fn query_rows(
+        &self,
+        token: u64,
+        kind: &str,
+        exchange: &str,
+        instrument: &str,
+        product: &str,
+    ) -> PyResult<()> {
+        let kind = crate::query_rows::RowKind::parse(kind)
+            .ok_or_else(|| PyValueError::new_err("unknown CTP query"))?;
+        if !kind.valid_filter(exchange, instrument) {
+            return Err(PyValueError::new_err("invalid CTP contract filter"));
+        }
+        self.commands.try_send(json!({"aid":"qry_rows","query":kind.name(),"token":token,"exchange":exchange,"instrument":instrument,"product":product}))
+            .map_err(|_|PyRuntimeError::new_err("native query queue unavailable"))
+    }
+    fn query_statement(&self, date: u32) -> PyResult<()> {
+        if !(10000101..=99991231).contains(&date) {
+            return Err(PyValueError::new_err("expected YYYYMMDD"));
+        }
+        self.commands
+            .try_send(json!({"aid":"qry_settlement_info","date":date}))
+            .map_err(|_| PyRuntimeError::new_err("native query queue unavailable"))
+    }
     fn request_refresh(&self) -> PyResult<()> {
         self.commands
             .try_send(json!({"aid":"refresh"}))
@@ -146,4 +202,25 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let libraries = module.py().import_bound("tqsdk_ctp2.libraries")?;
     module.add("default_library", libraries.getattr("default_library")?)?;
     module.add_class::<NativeSession>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_info_preserves_the_c_string_boundary() {
+        assert!(product_info("中文").is_err());
+        for (value, expected) in [
+            ("", &b""[..]),
+            ("desk", &b"desk"[..]),
+            ("1234567890", &b"1234567890"[..]),
+            ("12345678901", &b"1234567890"[..]),
+            ("desk\0ignored", &b"desk"[..]),
+        ] {
+            let bytes = product_info(value).unwrap().map(|b| b as u8);
+            assert_eq!(&bytes[..expected.len()], expected);
+            assert!(bytes[expected.len()..].iter().all(|&b| b == 0));
+        }
+    }
 }

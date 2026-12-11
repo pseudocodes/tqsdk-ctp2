@@ -8,6 +8,15 @@ struct Fake {
     error: bool,
 }
 impl Driver for Fake {
+    fn records(&self, _: crate::query_rows::RowKind, _: &str, _: &str, _: i32) -> i32 {
+        unreachable!()
+    }
+    fn margin(&self, _: &str, _: &str, _: i32) -> i32 {
+        unreachable!()
+    }
+    fn statement(&self, _: u32, _: i32) -> i32 {
+        unreachable!()
+    }
     fn place(&self, _: &Value, _: &str, _: i32) -> Result<i32, String> {
         unreachable!()
     }

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from collections import Counter
 
 from tqsdk import TqNotify
-from simnow import SYMBOL, POSITION_FIELDS, simnow_api
+from examples.simnow import SYMBOL, POSITION_FIELDS, simnow_api
 
 TZ = timezone(timedelta(hours=8))
 

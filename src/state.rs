@@ -3,6 +3,9 @@ use crossbeam_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+// Shared by all broker reads in one logged-in TraderApi session.
+pub const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Connect,
@@ -43,7 +46,7 @@ impl Phase {
             Ready => Positions,
         }
     }
-    fn query(self) -> bool {
+    pub(crate) fn query(self) -> bool {
         matches!(
             self,
             Self::Positions | Self::Funds | Self::Orders | Self::Trades
@@ -51,6 +54,9 @@ impl Phase {
     }
 }
 pub enum SpiEvent {
+    Statement(i32, bool, i32, Option<crate::queries::Part>),
+    Margin(i32, bool, i32, Option<crate::margin::MarginRow>),
+    Records(crate::query_rows::RowKind, i32, bool, i32, Option<Value>),
     Connected,
     Disconnected(i32),
     Order(Value),
@@ -61,6 +67,15 @@ pub enum SpiEvent {
 }
 pub trait Driver {
     fn request(&self, phase: Phase, id: i32) -> i32;
+    fn margin(&self, exchange: &str, instrument: &str, id: i32) -> i32;
+    fn records(
+        &self,
+        kind: crate::query_rows::RowKind,
+        exchange: &str,
+        instrument: &str,
+        id: i32,
+    ) -> i32;
+    fn statement(&self, date: u32, id: i32) -> i32;
     fn place(&self, p: &Value, reference: &str, id: i32) -> Result<i32, String>;
     fn cancel(&self, o: &Value, id: i32) -> Result<i32, String>;
 }
@@ -108,11 +123,30 @@ pub fn drive<D: Driver>(
     let mut day = String::new();
     let mut book = crate::book::Book::default();
     let mut startup_fills = std::collections::HashSet::new();
+    let mut reads = crate::queries::Queries::default();
+    let mut deferred_refresh = false;
     loop {
         if stop.try_recv().is_ok() {
             return Ok(());
         }
         let now = Instant::now();
+        reads.tick(
+            d,
+            phase == Ready && !deferred_refresh,
+            &mut next_query,
+            gap,
+            &mut id,
+            out,
+        )?;
+        if deferred_refresh && phase == Ready && !reads.inflight() {
+            deferred_refresh = false;
+            phase = Positions;
+            deadline = now + timeout;
+            dirty = false;
+            rows = Rows::default();
+            phase_msg(phase);
+            scheduled = Some(next_query.max(now));
+        }
         if phase != Ready && now >= deadline {
             return Err(format!("CTP {} timed out", phase.name()));
         }
@@ -124,7 +158,7 @@ pub fn drive<D: Driver>(
                 .ok_or("request id exhausted")?;
             let rc = d.request(phase, id);
             if phase.query() {
-                next_query = now + gap;
+                next_query = Instant::now() + gap;
             }
             if phase.query() && matches!(rc, -2 | -3) {
                 scheduled = Some(next_query);
@@ -142,12 +176,36 @@ pub fn drive<D: Driver>(
                 .min(deadline)
                 .saturating_duration_since(Instant::now())
         };
+        let wait = reads.wake(phase == Ready, next_query).map_or(wait, |t| {
+            wait.min(t.saturating_duration_since(Instant::now()))
+        });
         let ev = crossbeam_channel::select! {
             recv(stop)->_=>return Ok(()),
             recv(commands)->v=>{
                 let p=v.map_err(|_| "native command channel closed")?;
                 if !book.initialized{return Err("command before account initialization".into());}
+                if p["aid"]=="qry_rows" {
+                    use crate::{book::s,query_rows::{RowKind,RowQuery}};
+                    let kind=RowKind::parse(s(&p,"query")).ok_or("unknown row query")?;
+                    let query=RowQuery::new(p["token"].as_u64().ok_or("missing query token")?,kind,
+                        s(&p,"exchange"),s(&p,"instrument"),s(&p,"product"));
+                    reads.records(query,Instant::now(),timeout);
+                    continue;
+                }
+                if p["aid"]=="qry_margin_rate" {
+                    let query=crate::margin::MarginQuery::new(
+                        p["token"].as_u64().ok_or("missing margin request token")?,
+                        crate::book::s(&p,"exchange"),crate::book::s(&p,"instrument"));
+                    reads.margin(query,Instant::now(),timeout);
+                    continue;
+                }
+                if p["aid"]=="qry_settlement_info" {
+                    let date=p["date"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("invalid query date")?;
+                    reads.statement(date,Instant::now(),timeout);
+                    continue;
+                }
                 if p["aid"]=="refresh" {
+                    if reads.inflight(){deferred_refresh=true;continue}
                     if phase==Ready {
                         phase=Positions;deadline=Instant::now()+timeout;dirty=false;rows=Rows::default();
                         phase_msg(phase);scheduled=Some(next_query.max(Instant::now()));
@@ -161,6 +219,19 @@ pub fn drive<D: Driver>(
             default(wait)=>continue
         };
         match ev {
+            SpiEvent::Records(kind, req, last, code, row) => {
+                reads.records_reply(kind, req, last, code, row, out);
+                continue;
+            }
+            SpiEvent::Margin(req, last, code, row) => {
+                reads.margin_reply(req, last, code, row, out);
+                continue;
+            }
+            SpiEvent::Statement(req, last, code, part) => {
+                reads.statement_reply(req, last, code, part, out);
+                continue;
+            }
+            SpiEvent::Error(req, code) if reads.error(req, code, out) => continue,
             SpiEvent::Connected if phase == Connect => phase = Authenticate,
             SpiEvent::Connected => continue,
             // Never continue using an old session as a synchronized account.
@@ -213,6 +284,10 @@ pub fn drive<D: Driver>(
                     let _ = out.send(book.publish());
                 } else if let SpiEvent::Trade(t) = event {
                     startup_fills.insert(crate::book::trade_key("", &t));
+                }
+                if reads.inflight() {
+                    deferred_refresh = true;
+                    continue;
                 }
                 if phase == Ready {
                     deadline = Instant::now() + timeout;
@@ -370,11 +445,12 @@ fn dispatch_command<D: Driver>(
                 return Ok(());
             }
         };
-        if book.blocked.contains(&format!(
-            "{}.{}",
-            s(&p, "exchange_id"),
-            s(&p, "instrument_id")
-        )) {
+        let exchange = s(&p, "exchange_id");
+        let instrument = s(&p, "instrument_id");
+        let blocked = |ins: &str| book.blocked.contains(&format!("{exchange}.{ins}"));
+        if blocked(instrument)
+            || crate::orders::legs(instrument).is_some_and(|(a, b)| blocked(a) || blocked(b))
+        {
             Err("unresolved broker position discrepancy; insert disabled for this symbol".into())
         } else {
             d.place(&p, &reference, id)

@@ -2,11 +2,14 @@
 import asyncio
 import hashlib
 import json
+from datetime import date
+from itertools import count
 
-from tqsdk.tradeable.mixin import FutureMixin
+from tqsdk.tradeable.otg.tqaccount import TqAccount
 from tqsdk.tradeable.tradeable import Tradeable
 
 from .libraries import trader_library
+from .symbols import ctp_symbol
 from .snapshot import snapshot
 from .notify import TradeNotifications
 
@@ -15,28 +18,51 @@ class Ctp2Error(RuntimeError):
     pass
 
 
-class TqCtp2(Tradeable, FutureMixin):
+class _Statements(dict):
+    """TqApi indexes this cache synchronously. Surface query errors only to that caller."""
+    def __getitem__(self, day):
+        result = super().__getitem__(day)
+        if isinstance(result, Ctp2Error):
+            del self[day]  # retry the broker on the next call
+            raise result
+        return result
+
+
+class TqCtp2(TqAccount):
     """Native CTP account. Passing it to TqApi starts the worker after TqAuth validation."""
 
     def __init__(self, account_id, password, front_broker, front_url, app_id, auth_code,
-                 *, library_path=None, production_mode=True, timeout=45):
-        self._account_id = account_id
-        self._broker_id = front_broker
+                 *, library_path=None, production_mode=True, timeout=45, user_product_info=""):
         self._front = front_url
         self._config = (front_url, front_broker, account_id, password, app_id, auth_code)
+        if not isinstance(user_product_info, str):
+            raise TypeError("user_product_info must be a string")
+        if not user_product_info.partition("\0")[0].isascii():
+            raise ValueError("user_product_info must be ASCII")
+        self._user_product_info = user_product_info
         self._library_path = library_path
         self._production = production_mode
         self._timeout = timeout
         self._running = False
         self.native_status = {"phase": "configured", "ready": False, "generation": 0}
-        super().__init__()
+        super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=front_url)
+        self._otg_capabilities = {"shfe_ine_combination": True}
+        self._settlement_info = _Statements()
+        self._query_tokens = count(1)
+        self._query_waiters = {}
+
+    # This account owns its native transport, just as it did before inheriting
+    # the 3.10.6 TqAccount interfaces for spread orders and dated statements.
+    _account_auth = Tradeable._account_auth
+    _account_info = Tradeable._account_info
+    _connect_td = Tradeable._connect_td
+
+    def _update_otg_info(self, api):
+        pass  # front/broker were supplied by the caller, no OTG address discovery
 
     @property
     def _account_name(self):
         return self._account_id
-
-    # An independent CTP provider uses the base Tradeable account declaration.
-    # TqApi still performs TqAuth login and normal market-data authorization.
 
     def _get_account_key(self):
         return hashlib.sha256(json.dumps(["TqCtp2", self._broker_id, self._account_id, self._front]).encode()).hexdigest()
@@ -49,21 +75,25 @@ class TqCtp2(Tradeable, FutureMixin):
 
     def _open(self):
         from ._native import NativeSession
-        return NativeSession(*self._config, trader_library(self._library_path), self._production, self._timeout)
+        return NativeSession(*self._config, trader_library(self._library_path), self._production, self._timeout,
+                             user_product_info=self._user_product_info)
 
     async def _run(self, api, api_send_chan, api_recv_chan, md_send_chan, md_recv_chan):
         if self._running or getattr(api, "_backtest", None):
             raise Ctp2Error("TqCtp2 requires a single active live TqApi")
         self._api, self._md_tx, self._api_rx = api, md_send_chan, api_recv_chan
         self._running = True
+        self._settlement_info.clear()
         self._known = {}
         self._quotes = {}
         self._notices = TradeNotifications(self._account_id)
         self._generation = 0
         self.native_status = {"phase":"starting","ready":False,"generation":0}
-        session = reader = None
+        from .api_queries import bind_query_methods
+        session = reader = bindings = None
         try:
             session = self._session = self._open()
+            bindings = bind_query_methods(api)
             async def read_events():
                 try:
                     while True:
@@ -71,6 +101,15 @@ class TqCtp2(Tradeable, FutureMixin):
                         if raw is None:
                             raise Ctp2Error("CTP worker closed unexpectedly")
                         event = json.loads(raw)
+                        if event["kind"] == "query_result":
+                            future = self._query_waiters.get(event["token"])
+                            if future is not None and not future.done():
+                                future.set_result(event)
+                            continue
+                        if event["kind"] == "statement":
+                            self._settlement_info[event["date"]] = (
+                                Ctp2Error(event["error"]) if "error" in event else event["text"])
+                            continue
                         await api_send_chan.send({"aid":"_ctp2_event","_ctp2_event":event})
                         if event["kind"]=="error":
                             return
@@ -79,7 +118,7 @@ class TqCtp2(Tradeable, FutureMixin):
                 except Exception as exc:
                     await api_send_chan.send({"aid":"_ctp2_event","_ctp2_event":{"kind":"error","reason":type(exc).__name__}})
             reader=api.create_task(read_events())
-            await super()._run(api,api_send_chan,api_recv_chan,md_send_chan,md_recv_chan)
+            await Tradeable._run(self,api,api_send_chan,api_recv_chan,md_send_chan,md_recv_chan)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -93,6 +132,12 @@ class TqCtp2(Tradeable, FutureMixin):
                 if reader is not None:
                     await api._cancel_task(reader)
             finally:
+                if bindings is not None:
+                    bindings.release()
+                for future in self._query_waiters.values():
+                    if not future.done():
+                        future.set_result({"error": "CTP session closed during query"})
+                self._query_waiters.clear()
                 self._session=None
                 self._running=False
                 self.native_status["ready"]=False
@@ -133,13 +178,26 @@ class TqCtp2(Tradeable, FutureMixin):
                 diff["notify"]=notices
             self._diffs.append(diff)
         elif self._is_self_trade_pack(pack):
+            if pack["aid"] == "qry_settlement_info":
+                day = pack["trading_day"]
+                try:
+                    if type(day) is not int or len(str(day)) != 8:
+                        raise ValueError("expected YYYYMMDD")
+                    date(day // 10000, day // 100 % 100, day % 100)
+                    if not self.native_status["ready"]:
+                        raise Ctp2Error("native account is not ready")
+                    self._session.query_statement(day)
+                except (ValueError, RuntimeError) as exc:
+                    self._settlement_info[day] = Ctp2Error(str(exc))
+                return
             if pack["aid"] not in ("insert_order", "cancel_order"):
                 raise Ctp2Error("unsupported TqCtp2 request: " + pack["aid"])
             if not self.native_status["ready"]:
                 raise Ctp2Error("native account is not ready")
             if pack["aid"] == "insert_order":
-                symbol = pack["exchange_id"] + "." + pack["instrument_id"]
-                pack = dict(pack, instrument_class=self._api._data["quotes"][symbol].ins_class)
+                symbol = ctp_symbol(pack["exchange_id"] + "." + pack["instrument_id"])
+                pack = dict(pack, instrument_id=symbol.split(".", 1)[1],
+                            instrument_class=self._api._data["quotes"][symbol].ins_class)
             self._session.submit(json.dumps(pack, allow_nan=False))
             if pack["aid"] == "cancel_order" or pack["order_id"] not in self._known.get("orders", set()):
                 self._notices.requested(pack)

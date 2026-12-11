@@ -18,13 +18,102 @@ BODIES = {
     "Release": "delete this;",
     "ReqAuthenticate": """
         if (strcmp(pReqAuthenticateField->UserID, "offline")) abort();
+        if (memcmp(pReqAuthenticateField->UserProductInfo, "0123456789", 11)) abort();
         CThostFtdcRspAuthenticateField a{};
         spi->OnRspAuthenticate(&a,nullptr,nRequestID,true); return 0;""",
     "ReqUserLogin": """
+        if (memcmp(pReqUserLoginField->UserProductInfo, "0123456789", 11)) abort();
         CThostFtdcRspUserLoginField a{}; strcpy(a.TradingDay,"20261211"); a.FrontID=1; a.SessionID=2; strcpy(a.MaxOrderRef,"17");
-        spi->OnRspUserLogin(&a,nullptr,nRequestID,true); return 0;""",
+        logged_in=true;spi->OnRspUserLogin(&a,nullptr,nRequestID,true); return 0;""",
     "ReqSettlementInfoConfirm": """
-        spi->OnRspSettlementInfoConfirm(pSettlementInfoConfirm,nullptr,nRequestID,true); return 0;""",
+        if (!logged_in || settlement_confirmed) return -95;
+        settlement_confirmed=true;spi->OnRspSettlementInfoConfirm(pSettlementInfoConfirm,nullptr,nRequestID,true); return 0;""",
+    "ReqQryInstrumentCommissionRate": r"""
+        auto q=pQryInstrumentCommissionRate;
+        if (strcmp(q->BrokerID,"9999") || strcmp(q->InvestorID,"offline") || strcmp(q->ExchangeID,"DCE")) return -91;
+        if (strcmp(q->InstrumentID,"m2705")) {spi->OnRspQryInstrumentCommissionRate(nullptr,nullptr,nRequestID,true);return 0;}
+        if (!commission_retried){commission_retried=true;return -3;}
+        CThostFtdcInstrumentCommissionRateField a{};
+        strcpy(a.ExchangeID,"DCE");strcpy(a.BrokerID,"9999");strcpy(a.InvestUnitID,"unit-A");
+        a.InvestorRange='3';a.BizType='1';strcpy(a.InstrumentID,"m");
+        a.OpenRatioByMoney=0.000123; a.OpenRatioByVolume=1.1;
+        a.CloseRatioByMoney=0.000234; a.CloseRatioByVolume=2.2;
+        a.CloseTodayRatioByMoney=0.000345; a.CloseTodayRatioByVolume=3.3;
+        strcpy(a.InvestorID,"other");spi->OnRspQryInstrumentCommissionRate(&a,nullptr,nRequestID,false);
+        strcpy(a.InvestorID,"offline");spi->OnRspQryInstrumentCommissionRate(&a,nullptr,nRequestID,false);
+        strcpy(a.InstrumentID,"m2705");strcpy(a.InvestUnitID,"unit-B");a.CloseTodayRatioByMoney=0.0;
+        spi->OnRspQryInstrumentCommissionRate(&a,nullptr,nRequestID,true);return 0;""",
+    "ReqQryInstrumentOrderCommRate": r"""
+        auto q=pQryInstrumentOrderCommRate;
+        if (!order_fee_retried){order_fee_retried=true;return -2;}
+        if (strcmp(q->BrokerID,"9999") || strcmp(q->InvestorID,"offline")) return -91;
+        CThostFtdcInstrumentOrderCommRateField a{};strcpy(a.ExchangeID,"CFFEX");strcpy(a.InstrumentID,"IF");
+        a.InvestorRange='1'; a.HedgeFlag='1'; a.OrderCommByVolume=0.0;a.OrderActionCommByVolume=0.2;
+        a.OrderCommByTrade=0.3; a.OrderActionCommByTrade=0.4;
+        spi->OnRspQryInstrumentOrderCommRate(&a,nullptr,nRequestID-1,false);
+        spi->OnRspQryInstrumentOrderCommRate(&a,nullptr,nRequestID,false);
+        a.HedgeFlag='3';a.OrderCommByVolume=0.5;spi->OnRspQryInstrumentOrderCommRate(&a,nullptr,nRequestID,false);
+        CThostFtdcRspInfoField e{};e.ErrorID=86;
+        spi->OnRspQryInstrumentOrderCommRate(nullptr,strcmp(q->InstrumentID,"IF2703")?&e:nullptr,nRequestID,true);
+        return 0;""",
+    "ReqQryInvestorPositionDetail": r"""
+        auto q=pQryInvestorPositionDetail;
+        if (strcmp(q->BrokerID,"9999") || strcmp(q->InvestorID,"offline")) return -91;
+        bool all=!q->InstrumentID[0] && !q->ExchangeID[0];
+        if (!all && (strcmp(q->InstrumentID,"m2705") || strcmp(q->ExchangeID,"DCE"))) {
+            spi->OnRspQryInvestorPositionDetail(nullptr,nullptr,nRequestID,true);return 0;
+        }
+        CThostFtdcInvestorPositionDetailField a{};strcpy(a.BrokerID,"9999");strcpy(a.InvestorID,"other");
+        strcpy(a.ExchangeID,"DCE");strcpy(a.InstrumentID,"m2705");strcpy(a.OpenDate,"20261210");
+        strcpy(a.TradingDay,"20261211");strcpy(a.TradeID,"shared");strcpy(a.InvestUnitID,"unit-A");a.Direction='0';a.HedgeFlag='1';
+        a.Volume=2;a.OpenPrice=3000.5;a.TradeType='0';a.Margin=82;a.ExchMargin=72;
+        a.CloseVolume=1;a.CloseAmount=30500;a.PositionProfitByDate=-5.0;a.PositionProfitByTrade=12.5;
+        spi->OnRspQryInvestorPositionDetail(&a,nullptr,nRequestID,false);
+        strcpy(a.InvestorID,"offline");spi->OnRspQryInvestorPositionDetail(&a,nullptr,nRequestID,false);
+        strcpy(a.OpenDate,"20261211");strcpy(a.InvestUnitID,"unit-B");a.Direction='1';a.Volume=1;
+        spi->OnRspQryInvestorPositionDetail(&a,nullptr,nRequestID,false);
+        strcpy(a.ExchangeID,"SHFE");strcpy(a.InstrumentID,"rb2705");a.SettlementPrice=std::numeric_limits<double>::max();
+        spi->OnRspQryInvestorPositionDetail(&a,nullptr,nRequestID,false);
+        spi->OnRspQryInvestorPositionDetail(nullptr,nullptr,nRequestID,true);return 0;""",
+    "ReqQryInstrumentMarginRate": r"""
+        auto q=pQryInstrumentMarginRate;
+        if (strcmp(q->BrokerID,"9999") || strcmp(q->InvestorID,"offline") || q->HedgeFlag!='1') return -91;
+        CThostFtdcRspInfoField e{}; e.ErrorID=84;
+        if (!strcmp(q->InstrumentID,"IF2703")){spi->OnRspError(&e,nRequestID,true); return 0;}
+        if (strcmp(q->ExchangeID,"DCE")) return -92;
+        if (!rate_retried){rate_retried=true;return -3;}
+        spi->OnRspQryInstrumentMarginRate(nullptr,&e,nRequestID-1,true);
+        CThostFtdcInstrumentMarginRateField a{};
+        strcpy(a.ExchangeID,"DCE");strcpy(a.BrokerID,"9999");strcpy(a.InvestorID,"offline");
+        a.HedgeFlag='1';a.InvestorRange='3';a.LongMarginRatioByMoney=0.12345;a.ShortMarginRatioByMoney=0.15678;
+        a.LongMarginRatioByVolume=1.5;a.ShortMarginRatioByVolume=2.5;
+        if (!strcmp(q->InstrumentID,"m2705")){
+            strcpy(a.InstrumentID,"m");spi->OnRspQryInstrumentMarginRate(&a,nullptr,nRequestID,false);
+            strcpy(a.InstrumentID,"m2705");a.LongMarginRatioByMoney=0.10125;
+            spi->OnRspQryInstrumentMarginRate(&a,nullptr,nRequestID,false);
+        }else if (!strcmp(q->InstrumentID,"a2705")){
+            strcpy(a.InstrumentID,"a");a.IsRelative=1;
+            spi->OnRspQryInstrumentMarginRate(&a,nullptr,nRequestID,false);
+        }
+        spi->OnRspQryInstrumentMarginRate(nullptr,nullptr,nRequestID,true);return 0;""",
+    "ReqQrySettlementInfo": r"""
+        if (strcmp(pQrySettlementInfo->InvestorID,"offline") || strcmp(pQrySettlementInfo->BrokerID,"9999")) return -91;
+        CThostFtdcRspInfoField e{}; e.ErrorID=83;
+        if (!strcmp(pQrySettlementInfo->TradingDay,"20261209")) {
+            if (!statement_error_sent) {statement_error_sent=true;spi->OnRspError(&e,nRequestID,true);}
+            else spi->OnRspQrySettlementInfo(nullptr,nullptr,nRequestID,true);
+            return 0;
+        }
+        if (strcmp(pQrySettlementInfo->TradingDay,"20261210") || statement_done) return -92;
+        statement_done=true;
+        spi->OnRspQrySettlementInfo(nullptr,&e,nRequestID-1,true);
+        CThostFtdcSettlementInfoField a{}; strcpy(a.TradingDay,"20261210");
+        // Split GBK "中" across fragments; deliver them out of sequence.
+        a.SequenceNo=2; strcpy(a.Content,"\xd0  \r\n");
+        spi->OnRspQrySettlementInfo(&a,nullptr,nRequestID,false);
+        a.SequenceNo=1; strcpy(a.Content,"  \xd6");
+        spi->OnRspQrySettlementInfo(&a,nullptr,nRequestID,false);
+        spi->OnRspQrySettlementInfo(nullptr,nullptr,nRequestID,true);return 0;""",
     "ReqQryInvestorPosition": """
         if (pQryInvestorPosition->InstrumentID[0] || !pQryInvestorPosition->InvestorID[0]) abort();
         CThostFtdcInvestorPositionField p{}; strcpy(p.ExchangeID,"DCE"); strcpy(p.InstrumentID,"m2705");
@@ -53,6 +142,25 @@ BODIES = {
         spi->OnRspQryOrder(nullptr,nullptr,nRequestID,true);return 0;""",
     "ReqOrderInsert": """
         auto q=pInputOrder;
+        if (strcmp(q->InstrumentID,"m2705")) {
+            bool ok=false;
+            if (!strcmp(q->InstrumentID,"SP au2610&au2704"))
+                ok=q->OrderPriceType=='2' && q->LimitPrice==-2 && q->CombOffsetFlag[1]=='3' && q->CombHedgeFlag[1]=='1' && !q->IsSwapOrder;
+            if (!strcmp(q->InstrumentID,"SP m2701&m2705"))
+                ok=q->OrderPriceType=='2' && q->LimitPrice==0 && q->IsSwapOrder==1 && !q->CombOffsetFlag[1];
+            if (!strcmp(q->InstrumentID,"a2705"))
+                ok=q->OrderPriceType=='1' && q->LimitPrice==0 && q->TimeCondition=='1';
+            if (!strcmp(q->InstrumentID,"IF2703"))
+                ok=(q->OrderPriceType=='3'||q->OrderPriceType=='G') && q->LimitPrice==0 && q->TimeCondition=='1';
+            if (!ok) return -99;
+            CThostFtdcOrderField o{}; o.FrontID=1; o.SessionID=2; strcpy(o.ExchangeID,q->ExchangeID);
+            strcpy(o.InstrumentID,q->InstrumentID); strcpy(o.OrderRef,q->OrderRef); strcpy(o.OrderSysID,q->OrderRef);
+            o.VolumeTotalOriginal=o.VolumeTotal=q->VolumeTotalOriginal; o.OrderStatus='5'; o.Direction=q->Direction;
+            memcpy(o.CombOffsetFlag,q->CombOffsetFlag,sizeof(o.CombOffsetFlag));
+            o.IsSwapOrder=q->IsSwapOrder; o.OrderPriceType=q->OrderPriceType; o.LimitPrice=q->LimitPrice;
+            o.TimeCondition=q->TimeCondition; o.VolumeCondition=q->VolumeCondition; strcpy(o.StatusMsg,"wire ok");
+            spi->OnRtnOrder(&o);return 0;
+        }
         if (strcmp(q->BrokerID,"9999")||strcmp(q->InvestorID,"offline")||!q->OrderRef[0]
             ||strcmp(q->InstrumentID,"m2705")||q->VolumeTotalOriginal!=10||q->LimitPrice!=100
             ||q->CombOffsetFlag[0]!='0'||q->CombHedgeFlag[0]!='1'||q->Direction!='0'
@@ -62,6 +170,7 @@ BODIES = {
         strcpy(mine.OrderSysID,"SYSNEW");strcpy(mine.ExchangeID,"DCE");strcpy(mine.InstrumentID,"m2705");
         mine.VolumeTotalOriginal=10;mine.VolumeTotal=10;mine.Direction='0';mine.CombOffsetFlag[0]='0';
         mine.OrderPriceType='2';mine.TimeCondition='3';mine.VolumeCondition='1';mine.LimitPrice=100;
+        strcpy(mine.StatusMsg, "\\xd2\\xd1\\xb1\\xa8\\xb5\\xa5");  // GBK: 已报单
         mine.OrderStatus='3';spi->OnRtnOrder(&mine);return 0;""",
     "ReqOrderAction": """
         auto a=pInputOrderAction;
@@ -76,7 +185,7 @@ BODIES = {
         spi->OnRspQryTrade(&t,nullptr,nRequestID,true);return 0;"""
 }
 
-def build(out):
+def build(out, *, forbid_trade_requests=False):
     project = Path(__file__).resolve().parents[1]
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version=1", "--locked"], cwd=project
@@ -96,10 +205,25 @@ def build(out):
             if name.startswith("Subscribe"): body = ""
             elif name == "GetTradingDay": body = 'return "20261211";'
             else: body = 'abort();'
+        if forbid_trade_requests and name in {"ReqOrderInsert", "ReqOrderAction"}:
+            # Fail the offline query test if it ever reaches either trading entry point.
+            body = "abort();"
+        if name.startswith("ReqQry") and name in BODIES:
+            # Observe entry to the actual vendor ABI, including flow-control retries.
+            body = "if (!settlement_confirmed || !query_spacing_ok()) return -98;\n" + body
         methods.append(decl+" override {"+body+"}")
     source = out/"trader.cpp"
-    source.write_text('#include "ThostFtdcTraderApi.h"\n#include <cstdlib>\n#include <cstring>\n'
-                      +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; bool placed=false,filled=false,cancel_attempted=false; CThostFtdcOrderField mine{};\n'
+    source.write_text('#include "ThostFtdcTraderApi.h"\n#include <cstdlib>\n#include <cstring>\n#include <limits>\n#include <chrono>\n'
+                      +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; bool logged_in=false,settlement_confirmed=false,order_fee_retried=false,commission_retried=false,rate_retried=false,placed=false,filled=false,cancel_attempted=false,statement_error_sent=false,statement_done=false; CThostFtdcOrderField mine{};\n'
+                      +"""std::chrono::steady_clock::time_point previous_query{};
+                          bool query_spacing_ok() {
+                              auto now=std::chrono::steady_clock::now();
+                              bool ok=previous_query==std::chrono::steady_clock::time_point{} ||
+                                  now-previous_query>=std::chrono::milliseconds(1100);
+                              previous_query=now;
+                              return ok;
+                          }
+                      """
                       +'\n'.join(methods)+'\n};\n'
                       +'CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*,bool){return new Fixture();}\n')
     library=out/("fixture.dylib" if mac else "fixture.so")

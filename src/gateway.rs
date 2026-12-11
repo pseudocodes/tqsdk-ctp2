@@ -1,4 +1,5 @@
 use crate::{
+    query_rows::RowKind,
     state::{self, Driver, Phase, SpiEvent},
     Config,
 };
@@ -8,7 +9,7 @@ use ctp2rs::{
     v1alpha1::*,
 };
 use serde_json::{json, Value};
-use std::{os::raw::c_char, path::Path, time::Duration};
+use std::{cell::Cell, os::raw::c_char, path::Path, time::Instant};
 
 fn txt(b: &[c_char]) -> String {
     gb18030_cstr_i8_to_str(b)
@@ -17,6 +18,13 @@ fn txt(b: &[c_char]) -> String {
 }
 fn ch(x: c_char) -> String {
     (x as u8 as char).to_string()
+}
+fn flag(x: c_char) -> String {
+    if x == 0 {
+        String::new()
+    } else {
+        ch(x)
+    }
 }
 fn err(e: Option<&CThostFtdcRspInfoField>) -> i32 {
     e.map_or(0, |r| r.ErrorID)
@@ -29,7 +37,7 @@ fn order_row(r: &CThostFtdcOrderField) -> Value {
     json!({
         "exchange":txt(&r.ExchangeID),"instrument":txt(&r.InstrumentID),"sys_id":txt(&r.OrderSysID),
         "day":txt(&r.TradingDay),"front":r.FrontID,"session":r.SessionID,"reference":txt(&r.OrderRef),"direction":ch(r.Direction),
-        "offset":ch(r.CombOffsetFlag[0]),"status":ch(r.OrderStatus),"price":num(r.LimitPrice),
+        "offset":ch(r.CombOffsetFlag[0]),"offset2":ch(r.CombOffsetFlag[1]),"swap":r.IsSwapOrder != 0,"status":ch(r.OrderStatus),"price":num(r.LimitPrice),
         "volume":r.VolumeTotalOriginal,"left":r.VolumeTotal,"traded":r.VolumeTraded,
         "price_type":ch(r.OrderPriceType),"time_condition":ch(r.TimeCondition),"volume_condition":ch(r.VolumeCondition),
         "date":txt(&r.InsertDate),"time":txt(&r.InsertTime),"msg":txt(&r.StatusMsg)
@@ -42,10 +50,21 @@ fn trade_row(r: &CThostFtdcTradeField) -> Value {
         "volume":r.Volume,"price":num(r.Price),"date":txt(&r.TradeDate),"time":txt(&r.TradeTime)
     })
 }
-struct Spi(Sender<SpiEvent>);
+struct Spi {
+    events: Sender<SpiEvent>,
+    broker: String,
+    investor: String,
+}
 impl Spi {
+    fn broker_matches(&self, broker: &[c_char]) -> bool {
+        let broker = txt(broker);
+        broker.is_empty() || broker == self.broker
+    }
+    fn fee_scope_matches(&self, broker: &[c_char], range: c_char, investor: &[c_char]) -> bool {
+        self.broker_matches(broker) && (range as u8 != b'3' || txt(investor) == self.investor)
+    }
     fn send(&self, e: SpiEvent) {
-        let _ = self.0.send(e);
+        let _ = self.events.send(e);
     }
 }
 macro_rules! reply {
@@ -195,83 +214,209 @@ impl TraderSpi for Spi {
         })
     );
     reply!(on_rsp_qry_order, CThostFtdcOrderField, Orders, order_row);
+    fn on_rsp_qry_instrument_margin_rate(
+        &mut self,
+        row: Option<&CThostFtdcInstrumentMarginRateField>,
+        e: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let row = row
+            .filter(|r| {
+                r.HedgeFlag as u8 == b'1'
+                    && self.fee_scope_matches(&r.BrokerID, r.InvestorRange, &r.InvestorID)
+            })
+            .map(|r| crate::margin::MarginRow {
+                exchange: txt(&r.ExchangeID),
+                instrument: txt(&r.InstrumentID),
+                rates: [
+                    r.LongMarginRatioByMoney,
+                    r.ShortMarginRatioByMoney,
+                    r.LongMarginRatioByVolume,
+                    r.ShortMarginRatioByVolume,
+                ],
+                relative: r.IsRelative != 0,
+            });
+        self.send(SpiEvent::Margin(id, last, err(e), row));
+    }
+    fn on_rsp_qry_instrument_commission_rate(
+        &mut self,
+        row: Option<&CThostFtdcInstrumentCommissionRateField>,
+        e: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let row=row.filter(|r|self.fee_scope_matches(&r.BrokerID,r.InvestorRange,&r.InvestorID)).map(|r|json!({
+            "exchange_id":txt(&r.ExchangeID),"instrument_id":txt(&r.InstrumentID),
+            "investor_range":flag(r.InvestorRange),"investor_id":txt(&r.InvestorID),"broker_id":txt(&r.BrokerID),"invest_unit_id":txt(&r.InvestUnitID),"biz_type":flag(r.BizType),
+            "open_by_money":num(r.OpenRatioByMoney),"open_by_volume":num(r.OpenRatioByVolume),
+            "close_by_money":num(r.CloseRatioByMoney),"close_by_volume":num(r.CloseRatioByVolume),
+            "close_today_by_money":num(r.CloseTodayRatioByMoney),"close_today_by_volume":num(r.CloseTodayRatioByVolume)
+        }));
+        self.send(SpiEvent::Records(
+            RowKind::Commission,
+            id,
+            last,
+            err(e),
+            row,
+        ));
+    }
+    fn on_rsp_qry_instrument_order_comm_rate(
+        &mut self,
+        row: Option<&CThostFtdcInstrumentOrderCommRateField>,
+        e: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let row=row.filter(|r|self.fee_scope_matches(&r.BrokerID,r.InvestorRange,&r.InvestorID)).map(|r|json!({
+            "exchange_id":txt(&r.ExchangeID),"instrument_id":txt(&r.InstrumentID),
+            "investor_range":flag(r.InvestorRange),"investor_id":txt(&r.InvestorID),"broker_id":txt(&r.BrokerID),"invest_unit_id":txt(&r.InvestUnitID),"hedge_flag":flag(r.HedgeFlag),
+            "order_by_volume":num(r.OrderCommByVolume),"cancel_by_volume":num(r.OrderActionCommByVolume),
+            "order_by_trade":num(r.OrderCommByTrade),"cancel_by_trade":num(r.OrderActionCommByTrade)
+        }));
+        self.send(SpiEvent::Records(
+            RowKind::OrderCommission,
+            id,
+            last,
+            err(e),
+            row,
+        ));
+    }
+    fn on_rsp_qry_investor_position_detail(
+        &mut self,
+        row: Option<&CThostFtdcInvestorPositionDetailField>,
+        e: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let row = row.filter(|r| {
+            let investor = txt(&r.InvestorID);
+            self.broker_matches(&r.BrokerID) && (investor.is_empty() || investor == self.investor)
+        }).map(|r| json!({
+            "exchange_id":txt(&r.ExchangeID),"instrument_id":txt(&r.InstrumentID),"comb_instrument_id":txt(&r.CombInstrumentID),
+            "broker_id":txt(&r.BrokerID),"investor_id":txt(&r.InvestorID),
+            "direction":match r.Direction as u8 {b'0'=>Some("BUY"),b'1'=>Some("SELL"),_=>None},
+            "hedge_flag":flag(r.HedgeFlag),"open_date":txt(&r.OpenDate),"trade_id":txt(&r.TradeID),
+            "volume":r.Volume,"open_price":num(r.OpenPrice),"trading_day":txt(&r.TradingDay),
+            "settlement_id":r.SettlementID,"trade_type":flag(r.TradeType),
+            "close_profit_by_date":num(r.CloseProfitByDate),"close_profit_by_trade":num(r.CloseProfitByTrade),
+            "position_profit_by_date":num(r.PositionProfitByDate),"position_profit_by_trade":num(r.PositionProfitByTrade),
+            "margin":num(r.Margin),"exchange_margin":num(r.ExchMargin),
+            "margin_rate_by_money":num(r.MarginRateByMoney),"margin_rate_by_volume":num(r.MarginRateByVolume),
+            "last_settlement_price":num(r.LastSettlementPrice),"settlement_price":num(r.SettlementPrice),
+            "close_volume":r.CloseVolume,"close_amount":num(r.CloseAmount),"time_first_volume":r.TimeFirstVolume,
+            "invest_unit_id":txt(&r.InvestUnitID),"spec_posi_type":flag(r.SpecPosiType)
+        }));
+        self.send(SpiEvent::Records(
+            RowKind::PositionDetails,
+            id,
+            last,
+            err(e),
+            row,
+        ));
+    }
+    fn on_rsp_qry_settlement_info(
+        &mut self,
+        row: Option<&CThostFtdcSettlementInfoField>,
+        e: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let part = row.map(|r| crate::queries::Part {
+            day: txt(&r.TradingDay),
+            seq: r.SequenceNo,
+            content: r
+                .Content
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as u8)
+                .collect(),
+        });
+        self.send(SpiEvent::Statement(id, last, err(e), part));
+    }
     reply!(on_rsp_qry_trade, CThostFtdcTradeField, Trades, trade_row);
 }
 struct Gateway<'a> {
     api: TraderApi,
     cfg: &'a Config,
+    // Enabled only for diagnostics. No account, contract, payload or credentials are logged.
+    previous_query: Option<Cell<Option<Instant>>>,
+}
+impl Gateway<'_> {
+    fn trace_query(&self, name: &str, id: i32, issue: impl FnOnce() -> i32) -> i32 {
+        let Some(previous) = &self.previous_query else {
+            return issue();
+        };
+        let start = Instant::now();
+        let prior = previous.replace(Some(start));
+        let rc = issue();
+        let gap = prior.map(|t| start.duration_since(t).as_micros());
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "CTP_QUERY {}",
+            json!({"method":name,"id":id,"gap_us":gap,"rc":rc})
+        );
+        rc
+    }
 }
 impl Driver for Gateway<'_> {
-    fn place(&self, p: &Value, reference: &str, id: i32) -> Result<i32, String> {
-        use crate::book::s;
-        let mut q = CThostFtdcInputOrderField::default();
-        for (field, cap) in [
-            (s(p, "exchange_id"), q.ExchangeID.len()),
-            (s(p, "instrument_id"), q.InstrumentID.len()),
-        ] {
-            if field.is_empty()
-                || !field.is_ascii()
-                || field.as_bytes().contains(&0)
-                || field.len() >= cap
-            {
-                return Err("invalid CTP symbol".into());
+    fn records(&self, kind: RowKind, exchange: &str, instrument: &str, id: i32) -> i32 {
+        macro_rules! request {
+            ($ty:ty) => {{
+                let mut q = <$ty>::default();
+                q.BrokerID.set_str(&self.cfg.broker);
+                q.InvestorID.set_str(&self.cfg.user);
+                q.InstrumentID.set_str(instrument);
+                q
+            }};
+        }
+        match kind {
+            RowKind::Commission => {
+                let mut q = request!(CThostFtdcQryInstrumentCommissionRateField);
+                q.ExchangeID.set_str(exchange);
+                self.trace_query("req_qry_instrument_commission_rate", id, || {
+                    self.api.req_qry_instrument_commission_rate(&mut q, id)
+                })
+            }
+            RowKind::OrderCommission => {
+                // In 6.7.13 this request has no ExchangeID. Match the exchange on replies.
+                let mut q = request!(CThostFtdcQryInstrumentOrderCommRateField);
+                self.trace_query("req_qry_instrument_order_comm_rate", id, || {
+                    self.api.req_qry_instrument_order_comm_rate(&mut q, id)
+                })
+            }
+            RowKind::PositionDetails => {
+                let mut q = request!(CThostFtdcQryInvestorPositionDetailField);
+                q.ExchangeID.set_str(exchange);
+                self.trace_query("req_qry_investor_position_detail", id, || {
+                    self.api.req_qry_investor_position_detail(&mut q, id)
+                })
             }
         }
-        if p.get("offset_leg2").is_some()
-            || p["is_swap_order"] == true
-            || s(p, "instrument_id").contains('&')
-        {
-            return Err("combination orders not supported".into());
-        }
-        if s(p, "instrument_class") != "FUTURE" {
-            return Err("this backend supports ordinary futures only".into());
-        }
-        if s(p, "price_type") != "LIMIT" {
-            return Err("only LIMIT orders are supported".into());
-        }
-        q.LimitPrice = p["limit_price"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or("invalid limit price")?;
-        q.VolumeTotalOriginal = p["volume"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok())
-            .filter(|x| *x > 0)
-            .ok_or("invalid quantity")?;
-        q.RequestID = id;
-        q.Direction = match s(p, "direction") {
-            "BUY" => b'0',
-            "SELL" => b'1',
-            _ => return Err("invalid direction".into()),
-        } as _;
-        q.CombOffsetFlag[0] = match s(p, "offset") {
-            "OPEN" => b'0',
-            "CLOSE" => b'1',
-            "CLOSETODAY" => b'3',
-            _ => return Err("invalid offset".into()),
-        } as _;
-        (q.TimeCondition, q.VolumeCondition) =
-            match (s(p, "time_condition"), s(p, "volume_condition")) {
-                ("GFD", "ANY") => (b'3' as _, b'1' as _),
-                ("IOC", "ANY") => (b'1' as _, b'1' as _),
-                ("IOC", "ALL") => (b'1' as _, b'3' as _),
-                _ => return Err("unsupported order conditions".into()),
-            };
-        q.MinVolume = if q.VolumeCondition as u8 == b'3' {
-            q.VolumeTotalOriginal
-        } else {
-            1
-        };
+    }
+    fn margin(&self, exchange: &str, instrument: &str, id: i32) -> i32 {
+        let mut q = CThostFtdcQryInstrumentMarginRateField::default();
         q.BrokerID.set_str(&self.cfg.broker);
         q.InvestorID.set_str(&self.cfg.user);
-        q.UserID.set_str(&self.cfg.user);
-        q.ExchangeID.set_str(s(p, "exchange_id"));
-        q.InstrumentID.set_str(s(p, "instrument_id"));
-        q.OrderRef.set_str(reference);
-        q.OrderPriceType = b'2' as _;
-        q.CombHedgeFlag[0] = b'1' as _;
-        q.ContingentCondition = b'1' as _;
-        q.ForceCloseReason = b'0' as _;
+        q.ExchangeID.set_str(exchange);
+        q.InstrumentID.set_str(instrument);
+        q.HedgeFlag = b'1' as _;
+        self.trace_query("req_qry_instrument_margin_rate", id, || {
+            self.api.req_qry_instrument_margin_rate(&mut q, id)
+        })
+    }
+    fn statement(&self, date: u32, id: i32) -> i32 {
+        let mut q = CThostFtdcQrySettlementInfoField::default();
+        q.BrokerID.set_str(&self.cfg.broker);
+        q.InvestorID.set_str(&self.cfg.user);
+        q.TradingDay.set_str(&date.to_string());
+        self.trace_query("req_qry_settlement_info", id, || {
+            self.api.req_qry_settlement_info(&mut q, id)
+        })
+    }
+    fn place(&self, p: &Value, reference: &str, id: i32) -> Result<i32, String> {
+        let mut q = crate::orders::input(p, self.cfg, reference, id)?;
         Ok(self.api.req_order_insert(&mut q, id))
     }
     fn cancel(&self, o: &Value, id: i32) -> Result<i32, String> {
@@ -301,7 +446,11 @@ impl Driver for Gateway<'_> {
                 let mut q = <$ty>::default();
                 q.BrokerID.set_str(&c.broker);
                 q.InvestorID.set_str(&c.user);
-                api.$method(&mut q, id)
+                if p.query() {
+                    self.trace_query(stringify!($method), id, || api.$method(&mut q, id))
+                } else {
+                    api.$method(&mut q, id)
+                }
             }};
         }
         match p {
@@ -309,6 +458,7 @@ impl Driver for Gateway<'_> {
                 let mut q = CThostFtdcReqAuthenticateField::default();
                 q.BrokerID.set_str(&c.broker);
                 q.UserID.set_str(&c.user);
+                q.UserProductInfo = c.user_product_info;
                 q.AppID.set_str(&c.app);
                 q.AuthCode.set_str(&c.code);
                 api.req_authenticate(&mut q, id)
@@ -318,6 +468,7 @@ impl Driver for Gateway<'_> {
                 q.BrokerID.set_str(&c.broker);
                 q.UserID.set_str(&c.user);
                 q.Password.set_str(&c.password);
+                q.UserProductInfo = c.user_product_info;
                 api.req_user_login(&mut q, id)
             }
             Phase::Settlement => query!(
@@ -352,7 +503,11 @@ pub fn run(
     let flow_name = format!("{}/", flow.path().display());
     let (tx, rx) = crossbeam_channel::unbounded();
     // Drop order matters: API unregisters/releases the C++ SPI trampoline before the owning Box.
-    let mut spi = Box::new(Spi(tx));
+    let mut spi = Box::new(Spi {
+        events: tx,
+        broker: c.broker.clone(),
+        investor: c.user.clone(),
+    });
     let api = TraderApi::create_api(&c.library, &flow_name, c.production);
     if api.api_ptr.is_null() {
         return Err("CTP trader creation returned null".into());
@@ -362,7 +517,12 @@ pub fn run(
     api.subscribe_private_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK, 1);
     api.subscribe_public_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK);
     api.init();
-    let driver = Gateway { api, cfg: &c };
+    let driver = Gateway {
+        api,
+        cfg: &c,
+        previous_query: (std::env::var("TQCTP2_TRACE_QUERIES").as_deref() == Ok("1"))
+            .then(|| Cell::new(None)),
+    };
     state::drive(
         &driver,
         &rx,
@@ -370,6 +530,6 @@ pub fn run(
         out,
         commands,
         c.timeout,
-        Duration::from_millis(1100),
+        state::QUERY_INTERVAL,
     )
 }
