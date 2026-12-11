@@ -8,6 +8,11 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = ["tqsdk==3.10.6"]
 description = "Native CTP account and order execution for TqSdk"
+[project.urls]
+Repository = "https://github.com/pseudocodes/tqsdk-ctp2"
+Issues = "https://github.com/pseudocodes/tqsdk-ctp2/issues"
+Releases = "https://github.com/pseudocodes/tqsdk-ctp2/releases"
+
 [tool.maturin]
 python-source = "python"
 module-name = "tqsdk_ctp2._native"

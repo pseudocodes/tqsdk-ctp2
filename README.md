@@ -1,17 +1,17 @@
 # tqsdk-ctp2
 
-独立的 CTP 账户包，面向 TqSdk 3.10.6。**从 `tqsdk_ctp2` 导入 `TqCtp2`，从 `tqsdk` 导入 `TqApi` 和 `TqAuth`。** 无需修改或打补丁到 tqsdk-python。当前开发版支持单腿和交易所挂牌组合报单、撤单、成交推送、持仓对账及按交易日读取结算单。
+独立的 CTP 账户包，面向 TqSdk 3.10.6。**从 `tqsdk_ctp2` 导入 `TqCtp2`，从 `tqsdk` 导入 `TqApi` 和 `TqAuth`。** 无需修改或打补丁到 tqsdk-python。支持单腿和交易所挂牌组合报单、撤单、成交推送、持仓对账及按交易日读取结算单。
 
 ## 从 PyPI 安装
 
-当前项目尚未发布到 PyPI。首个正式版本发布后，可在标准 CPython 3.9–3.14 的虚拟环境中运行以下命令。pip 会安装依赖 `tqsdk==3.10.6` 并选择对应平台的 wheel，wheel 内已包含 CTP 6.7.13 动态库。
+在标准 CPython 3.9–3.14 的虚拟环境中运行以下命令。pip 会安装依赖 `tqsdk==3.10.6` 并选择对应平台的 wheel，wheel 内已包含 CTP 6.7.13 动态库。
 
 ```sh
 python -m pip install --index-url https://pypi.org/simple tqsdk-ctp2
 python -c "from importlib.metadata import version; from tqsdk_ctp2 import TqCtp2; print(version('tqsdk-ctp2'))"
 ```
 
-发布前，在已安装 Rust 的环境中，从当前仓库根目录运行 `python -m pip install .` 即可体验开发版。已有本地 wheel 时，见[安装与包内动态库](#安装与包内动态库)。
+要安装源码版本，可在已安装 Rust 的环境中从仓库根目录运行 `python -m pip install .`。已有本地 wheel 时，见[安装与包内动态库](#安装与包内动态库)。
 
 ## CTP 柜台查询
 
@@ -73,14 +73,14 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 
 ### 查询流控与跟踪
 
-在仓库根目录运行 `python examples/simnow_7x24_queries.py --trace` 可复现上述调用。[带计时的样例](examples/simnow_7x24_queries.py) 会逐项报告状态和耗时，单项失败后仍继续查询其余项。查询计时按会话独立，不限制报单或撤单。查询错误或超时不会返回半份明细，记录中的无效浮点值以 `None` 表示。
+在仓库根目录运行 `python examples/simnow_7x24_queries.py --trace` 可复现上述调用。[带计时的样例](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow_7x24_queries.py) 会逐项报告状态和耗时，单项失败后仍继续查询其余项。查询计时按会话独立，不限制报单或撤单。查询错误或超时不会返回半份明细，记录中的无效浮点值以 `None` 表示。
 
-1. [Python 查询入口](python/tqsdk_ctp2/api_queries.py) 为每次调用分配 token，将命令交给原生会话，并通过 `wait_update` 等待对应的 future。
-2. [会话状态机](src/state.rs) 在登录时初始创建一个单调时钟时间点 `next_query`。启动及复查的持仓、资金、委托和成交查询与[主动查询队列](src/queries.rs)共用它。主动查询只有在会话 Ready、无待处理复查、队首尚未发出且到达允许时间时才发送。
+1. [Python 查询入口](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/python/tqsdk_ctp2/api_queries.py) 为每次调用分配 token，将命令交给原生会话，并通过 `wait_update` 等待对应的 future。
+2. [会话状态机](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/src/state.rs) 在登录时初始创建一个单调时钟时间点 `next_query`。启动及复查的持仓、资金、委托和成交查询与[主动查询队列](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/src/queries.rs)共用它。主动查询只有在会话 Ready、无待处理复查、队首尚未发出且到达允许时间时才发送。
 3. 调用 CTP 方法返回后，统一按 `Instant::now() + QUERY_INTERVAL` 计算下次允许时间。返回 0 表示本地受理，随后按请求号等待对应类型的回报和末包。返回 -2 或 -3 时保留任务，待下一窗口用新的请求号重试。其他非零返回、柜台错误或超时按查询结果处理。
 4. 等待窗口期间，工作线程用 `crossbeam_channel::select!` 等待截止时间、命令和回调，仍可处理推送。回包完成后，Python 按 token 唤醒该调用。这个时钟只控制当前原生会话。
 
-`SIMNOW_QUERY.elapsed_s` 是一次 Python 方法从调用到返回的耗时。`--trace` 打开原生查询跟踪，`CTP_QUERY.gap_us` 是在 [CTP 调用边界](src/gateway.rs) 用单调时钟测得的相邻请求起点间隔（微秒，首次为空），`rc` 是本地 CTP 返回码。它们不表示服务器收到请求时的时间，也不能用 `rc=0` 单独判断查询成功。
+`SIMNOW_QUERY.elapsed_s` 是一次 Python 方法从调用到返回的耗时。`--trace` 打开原生查询跟踪，`CTP_QUERY.gap_us` 是在 [CTP 调用边界](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/src/gateway.rs) 用单调时钟测得的相邻请求起点间隔（微秒，首次为空），`rc` 是本地 CTP 返回码。它们不表示服务器收到请求时的时间，也不能用 `rc=0` 单独判断查询成功。
 
 ## 账户初始化
 
@@ -90,7 +90,7 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 
 ## SimNow 持仓与通知示例
 
-[simnow.py](examples/simnow.py) 默认只观察 `CFFEX.TL2703`，可用 `--symbol` 指定其他合约。它持有同一个 Position 活引用，在每次 `wait_update()` 返回后逐字段调用 `is_changing`；收到订单或成交消息时通过官方 `TqNotify` 读取。停止观察按 Ctrl-C。账户没有变化时不会重复打印相同手数。逐行情盈亏重估仍属于后续里程碑。
+[simnow.py](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow.py) 默认只观察 `CFFEX.TL2703`，可用 `--symbol` 指定其他合约。它持有同一个 Position 活引用，在每次 `wait_update()` 返回后逐字段调用 `is_changing`；收到订单或成交消息时通过官方 `TqNotify` 读取。停止观察按 Ctrl-C。账户没有变化时不会重复打印相同手数。逐行情盈亏重估仍属于后续里程碑。
 
 ```python
 from tqsdk import TqNotify
@@ -172,7 +172,7 @@ if text:
 
 ## 安装与包内动态库
 
-项目目前处于首次发布前的开发阶段。本地试构建使用同一个开发版本号。CTP API 的版本单独固定为 **6.7.13**。每个 wheel 包含对应平台的交易库和行情库，当前账户使用交易库，行情仍由 TqSdk 提供。
+Python 包版本和 CTP API 版本独立。**tqsdk-ctp2 0.1.0** 随包提供 **CTP 6.7.13**。每个 wheel 包含对应平台的交易库和行情库，当前账户使用交易库，行情仍由 TqSdk 提供。
 
 | wheel 目标平台 | 随包动态库 |
 |---|---|
@@ -193,7 +193,7 @@ python scripts/check_wheel.py
 
 ## 从源码构建
 
-在项目根目录使用 Rust 和 maturin 1.16 或更高的 1.x 版本。Cargo 从注册表获取锁定的 ctp2rs 绑定。构建脚本从本仓库 [vendor/ctp/6.7.13](vendor/ctp/6.7.13/) 中按 Rust 目标选择文件。两个 macOS 目标使用相同的厂商二进制。Linux 和 Windows 在对应的原生构建环境使用相同流程。
+在项目根目录使用 Rust 和 maturin 1.16 或更高的 1.x 版本。Cargo 从注册表获取锁定的 ctp2rs 绑定。构建脚本从本仓库 [vendor/ctp/6.7.13](https://github.com/pseudocodes/tqsdk-ctp2/tree/main/vendor/ctp/6.7.13/) 中按 Rust 目标选择文件。两个 macOS 目标使用相同的厂商二进制。Linux 和 Windows 在对应的原生构建环境使用相同流程。
 
 ```sh
 python scripts/build_wheel.py
@@ -208,9 +208,9 @@ python -m pytest -q tests
 
 `scripts/check_wheel.py` 从安装包定位两个动态库并调用厂商的版本函数，不连接前置。离线端到端测试通过原版 TqApi、PyO3 和测试用 CTP 动态库验证报单、撤单、成交和持仓复查。此测试夹具在 macOS 和 Linux 使用 C++ 编译器及 Cargo 依赖中的 6.7.13 头文件。Windows 可运行相同的 wheel 加载检查。
 
-[构建工作流](.github/workflows/build.yml) 为四个平台各构建一个 wheel，并在每个平台用标准 CPython 3.9–3.14 逐版安装和加载测试。main 运行另做一次 SimNow 启动检查。[发布工作流](.github/workflows/publish.yml) 在发布 GitHub Release 时复用同一提交的已验证产物。配置及演练方法见[打包与发布说明](scripts/PACKAGING.md)。
+[构建工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/build.yml) 为四个平台各构建一个 wheel，并在每个平台用标准 CPython 3.9–3.14 逐版安装和加载测试。main 运行另做一次 SimNow 启动检查。[发布工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/publish.yml) 在发布 GitHub Release 时复用同一提交的已验证产物。配置及演练方法见[打包与发布说明](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/scripts/PACKAGING.md)。
 
-[SimNow 持仓示例](examples/simnow.py) 默认只读，账户凭据从环境变量读取。[手动交易验收工具](integration/simnow_orders.py) 与查询样例分开。仅当操作者在仓库根目录显式运行 `python -m integration.simnow_orders --execute` 时才会下模拟单。GitHub Actions 不调用此工具。
+[SimNow 持仓示例](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow.py) 默认只读，账户凭据从环境变量读取。[手动交易验收工具](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/integration/simnow_orders.py) 与查询样例分开。仅当操作者在仓库根目录显式运行 `python -m integration.simnow_orders --execute` 时才会下模拟单。GitHub Actions 不调用此工具。
 
 ## 已覆盖的交易行为
 

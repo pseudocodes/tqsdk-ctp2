@@ -1,6 +1,6 @@
 [package]
 name = "tqsdk-ctp2"
-version = "0.1.0-dev.0"
+version = "0.1.0"
 edition = "2021"
 description = "Native CTP account and order execution for TqSdk"
 repository = "https://github.com/pseudocodes/tqsdk-ctp2"

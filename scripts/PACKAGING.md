@@ -43,4 +43,4 @@ Windows 虚拟环境的解释器通常是 `.venv/Scripts/python.exe`。可重复
 
 在 Cargo.toml 中设置拟发布版本，更新 Cargo.lock 并合并，确认构建测试通过，再为同一提交创建并发布 GitHub Release。标签使用 Python 包版本，例如版本 `0.1.0` 对应 `v0.1.0`。草稿、单独推送标签、普通提交或手动运行均不上传 PyPI。发布工作流按标签指向的完整提交 SHA 查找本仓库 main 成功构建的 `verified-distributions`，核对标签、包版本和全部文件，再以相同的不可变 artifact ID 交给 PyPI 作业。缺失或过期时，先重新运行该提交的 main 构建，再重试发布流程。
 
-演练时，在 Actions → Publish verified packages → Run workflow 选择 main，输入预期的版本标签（例如 `v0.1.0.dev0`）。演练会验证同一提交的构建产物，跳过 PyPI 上传。首次公开发布前需确认项目许可和厂商库的再分发条件。
+演练时，在 Actions → Publish verified packages → Run workflow 选择 main，输入预期的版本标签（例如 `v0.1.0`）。演练会验证同一提交的构建产物，跳过 PyPI 上传。首次公开发布前需确认项目许可和厂商库的再分发条件。
