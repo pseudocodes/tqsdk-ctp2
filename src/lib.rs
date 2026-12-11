@@ -19,7 +19,7 @@ use std::{
 };
 
 pub struct Config {
-    pub front: String,
+    pub fronts: Vec<String>,
     pub broker: String,
     pub user: String,
     pub password: String,
@@ -29,6 +29,63 @@ pub struct Config {
     pub library: PathBuf,
     pub production: bool,
     pub timeout: Duration,
+}
+
+#[derive(FromPyObject)]
+enum FrontAddresses {
+    One(String),
+    Multiple(Vec<String>),
+}
+
+impl FrontAddresses {
+    fn normalized(self) -> PyResult<Vec<String>> {
+        let input = match self {
+            Self::One(address) => vec![address],
+            Self::Multiple(addresses) => addresses,
+        };
+        if input.is_empty() {
+            return Err(PyValueError::new_err(
+                "at least one CTP front address is required",
+            ));
+        }
+        let mut fronts = Vec::new();
+        for (i, address) in input.into_iter().enumerate() {
+            if !valid_front(&address) {
+                return Err(PyValueError::new_err(format!(
+                    "invalid CTP front at index {i}: expected tcp://host:port"
+                )));
+            }
+            if !fronts.contains(&address) {
+                fronts.push(address);
+            }
+        }
+        Ok(fronts)
+    }
+}
+
+fn valid_front(address: &str) -> bool {
+    let Some((host, port)) = address
+        .strip_prefix("tcp://")
+        .and_then(|s| s.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let valid_host = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    valid_host
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
+}
+
+#[pyfunction]
+fn normalize_fronts(front: FrontAddresses) -> PyResult<Vec<String>> {
+    front.normalized()
 }
 
 /// ASCII product identifier. The CTP field includes its terminating NUL.
@@ -59,7 +116,7 @@ impl NativeSession {
     #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info=""))]
     #[allow(clippy::too_many_arguments)]
     fn new(
-        front: String,
+        front: FrontAddresses,
         broker: String,
         user: String,
         password: String,
@@ -83,14 +140,12 @@ impl NativeSession {
                 ));
             }
         }
-        if !front.starts_with("tcp://") || front.contains('\0') || !(1.0..=55.0).contains(&timeout)
-        {
-            return Err(PyValueError::new_err(
-                "invalid CTP front or initialization timeout",
-            ));
+        let fronts = front.normalized()?;
+        if !(1.0..=55.0).contains(&timeout) {
+            return Err(PyValueError::new_err("invalid CTP initialization timeout"));
         }
         let cfg = Config {
-            front,
+            fronts,
             broker,
             user,
             password,
@@ -180,11 +235,11 @@ impl NativeSession {
     }
     /// One Python reader. Blocking wait releases the GIL. None means the worker exited.
     fn recv(&self, py: Python<'_>) -> Option<String> {
-        py.allow_threads(|| self.events.recv().ok().map(|v| v.to_string()))
+        py.detach(|| self.events.recv().ok().map(|v| v.to_string()))
     }
     fn close(&self, py: Python<'_>) {
         let _ = self.stop.try_send(());
-        py.allow_threads(|| {
+        py.detach(|| {
             if let Some(worker) = self.worker.lock().unwrap().take() {
                 let _ = worker.join();
             }
@@ -199,8 +254,9 @@ impl Drop for NativeSession {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Keep the original import path for callers of _native.default_library().
-    let libraries = module.py().import_bound("tqsdk_ctp2.libraries")?;
+    let libraries = module.py().import("tqsdk_ctp2.libraries")?;
     module.add("default_library", libraries.getattr("default_library")?)?;
+    module.add_function(wrap_pyfunction!(normalize_fronts, module)?)?;
     module.add_class::<NativeSession>()
 }
 

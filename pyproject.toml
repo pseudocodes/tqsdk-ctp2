@@ -5,7 +5,17 @@ build-backend = "maturin"
 name = "tqsdk-ctp2"
 dynamic = ["version"]
 readme = "README.md"
-requires-python = ">=3.9"
+license = "Apache-2.0 AND LicenseRef-CTP-SDK"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = ["tqsdk==3.10.6"]
 description = "Native CTP account and order execution for TqSdk"
 [project.urls]
@@ -16,7 +26,6 @@ Releases = "https://github.com/pseudocodes/tqsdk-ctp2/releases"
 [tool.maturin]
 python-source = "python"
 module-name = "tqsdk_ctp2._native"
-features = ["extension-module"]
 
 include = [
     { path = "6.7.13/**/*", from = "out-dir", to = "tqsdk_ctp2/_vendor/" },

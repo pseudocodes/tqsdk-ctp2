@@ -17,9 +17,17 @@ def offline_account_api(tmp_path, monkeypatch, request):
     if sys.platform == "win32":
         pytest.skip("the C++ mock uses the Unix toolchain")
     assert not hasattr(TqApi, "get_margin_rates")
-    lib=build(tmp_path, forbid_trade_requests=getattr(request, "param", False))
-    account=TqCtp2("offline","example","9999","tcp://offline:1","app","code",library_path=str(lib),
-                    user_product_info="0123456789extra")
+    query_only = getattr(request, "param", False)
+    if query_only:
+        fronts = ["tcp://offline:1", "tcp://backup:2", "tcp://backup:3"]
+        lib = build(tmp_path, forbid_trade_requests=True, expected_fronts=fronts)
+        account = TqCtp2("offline", "example", "9999", front_addr=fronts,
+                         app_id="app", auth_code="code", library_path=str(lib),
+                         user_product_info="0123456789extra")
+    else:
+        lib = build(tmp_path)
+        account = TqCtp2("offline", "example", "9999", "tcp://offline:1", "app", "code",
+                         library_path=str(lib), user_product_info="0123456789extra")
     assert account.native_status["phase"]=="configured"
     assert account._account_auth=={"feature":None,"account_id":None,"auto_add":False}
     requests=[]

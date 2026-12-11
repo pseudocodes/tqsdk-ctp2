@@ -3,6 +3,7 @@ import ctypes
 from importlib import metadata
 from pathlib import Path
 import sys
+import sysconfig
 
 from tqsdk_ctp2 import TqCtp2, default_library
 from tqsdk_ctp2 import _native
@@ -16,6 +17,8 @@ def check():
     bundled = dist.locate_file("tqsdk_ctp2/_vendor/6.7.13").resolve()
     if not Path(_native.__file__).resolve().is_relative_to(bundled.parents[1]):
         raise RuntimeError("extension and CTP libraries must come from the same installation")
+    if Path(_native.__file__).name != "_native" + sysconfig.get_config_var("EXT_SUFFIX"):
+        raise RuntimeError("native extension must use the running CPython interpreter's ABI")
     if default_library() != _native.default_library():
         raise RuntimeError("native and Python trader paths disagree")
     for kind, api in [("trader", "CThostFtdcTraderApi"), ("md", "CThostFtdcMdApi")]:

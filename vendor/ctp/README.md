@@ -4,4 +4,4 @@
 
 macOS 保留两个 framework 中的 `Versions/A`、资源及原有签名。安装包直接定位该版本目录中的可执行文件，无需在安装时创建符号链接。厂商文件未经重新签名。
 
-[SHA256SUMS](6.7.13/SHA256SUMS) 记录各文件的 SHA-256，可用 `python scripts/verify_wheels.py` 核验 wheel 中的副本。第三方 CTP 库的使用和再分发条件需与本项目源码的许可分开核对。
+[SHA256SUMS](6.7.13/SHA256SUMS) 记录各文件的 SHA-256，可用 `python scripts/verify_wheels.py` 核验 wheel 中的副本。第三方 CTP SDK 的使用和再分发遵循厂商条款。根目录 [Apache-2.0 许可证](../../LICENSE) 适用于本项目原创源码，具体范围见 [NOTICE](../../NOTICE)。

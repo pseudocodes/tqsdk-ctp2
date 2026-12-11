@@ -513,7 +513,9 @@ pub fn run(
         return Err("CTP trader creation returned null".into());
     }
     api.register_spi(&mut *spi as *mut dyn TraderSpi);
-    api.register_front(&c.front);
+    for front in &c.fronts {
+        api.register_front(front);
+    }
     api.subscribe_private_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK, 1);
     api.subscribe_public_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK);
     api.init();

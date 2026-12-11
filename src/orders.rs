@@ -145,7 +145,7 @@ mod tests {
         extra: Value,
     ) -> Result<CThostFtdcInputOrderField, String> {
         let cfg = Config {
-            front: String::new(),
+            fronts: Vec::new(),
             broker: "9999".into(),
             user: "u".into(),
             app: String::new(),

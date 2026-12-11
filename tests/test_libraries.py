@@ -52,3 +52,35 @@ def test_native_account_uses_its_own_front():
     assert account._account_auth == {"feature": None, "account_id": None, "auto_add": False}
     with pytest.raises(ValueError, match="ASCII"):
         TqCtp2(*args, user_product_info="中文")
+
+
+def test_front_configuration_is_stable_and_backward_compatible():
+    import hashlib
+    import json
+    from tqsdk_ctp2 import TqCtp2
+    args = ("offline", "example", "9999")
+    first, second = "tcp://offline:1", "tcp://[::1]:2"
+    old = TqCtp2(*args, first, "app", "code")
+    expected_key = hashlib.sha256(json.dumps(["TqCtp2", "9999", "offline", first]).encode()).hexdigest()
+    assert old._account_key == expected_key
+    assert TqCtp2(*args, front_addr=[first], app_id="app", auth_code="code")._account_key == expected_key
+    source = [first, second, first]
+    multi = TqCtp2(*args, source, "app", "code")
+    source.clear()
+    assert multi._config[0] == (first, second)
+    assert multi._account_key != old._account_key
+    assert multi._account_key == TqCtp2(*args, front_addr=(second, first), app_id="app", auth_code="code")._account_key
+    with pytest.raises(TypeError, match="only one"):
+        TqCtp2(*args, first, "app", "code", front_addr=second)
+
+
+@pytest.mark.parametrize("bad", [None, [], "", ["tcp://one:1", ""], ["tcp://one:1", 42],
+                                  "http://one:1", "tcp://one", "tcp://:8", "tcp://one:99999",
+                                  "tcp://one:1,tcp://two:2", "tcp://one:12\0ignored"])
+def test_invalid_fronts_fail_before_connecting(bad):
+    from tqsdk_ctp2 import TqCtp2
+    from tqsdk_ctp2._native import NativeSession
+    with pytest.raises((ValueError, TypeError)):
+        TqCtp2("offline", "example", "9999", bad, "app", "code")
+    with pytest.raises((ValueError, TypeError)):
+        NativeSession(bad, "9999", "offline", "example", "app", "code", "unused", True, 4)

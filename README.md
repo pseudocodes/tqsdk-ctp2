@@ -4,7 +4,7 @@
 
 ## 从 PyPI 安装
 
-在标准 CPython 3.9–3.14 的虚拟环境中运行以下命令。pip 会安装依赖 `tqsdk==3.10.6` 并选择对应平台的 wheel，wheel 内已包含 CTP 6.7.13 动态库。
+在标准 CPython 3.10–3.14 的虚拟环境中运行以下命令。pip 会安装依赖 `tqsdk==3.10.6` 并选择对应平台的 wheel，wheel 内已包含 CTP 6.7.13 动态库。
 
 ```sh
 python -m pip install --index-url https://pypi.org/simple tqsdk-ctp2
@@ -87,6 +87,26 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 如柜台要求填写用户端产品信息，可传关键字参数 `user_product_info="mydesk"`，默认为空字符串。认证请求和登录请求均填写同一个 `UserProductInfo`。CTP 6.7.13 的字段为 `char[11]`，只接受 ASCII 产品标识，最多写入前 10 字节并保留结尾的 `\0`，输入中的第一个 `\0` 结束字符串。账号、密码、AppID 和 AuthCode 仍按原规则校验。
 
 账户构造本身不会连接前置。TqApi 挂载时创建 Rust 工作线程，依次连接、认证、登录、确认结算单，然后查询全账户持仓、资金、委托和当日成交。它继续使用原版 TqApi 的快期登录、行情授权和策略风控。本包不要求 `tq_direct`，也不向快期绑定资金账号。
+
+### 配置多个 CTP 前置（0.1.1 起）
+
+`front_url` 接受单个 `tcp://host:port` 字符串，也接受地址列表或元组；关键字 `front_addr` 是它的别名。二者任选其一。可将同一柜台、同一环境的多个地址注册到同一个 TraderApi：
+
+```python
+import os
+from tqsdk_ctp2 import TqCtp2
+
+acct = TqCtp2(
+    account_id=os.environ["SIMNOW_USER_0"],
+    password=os.environ["SIMNOW_PASS_0"],
+    front_broker="9999",
+    front_addr=["tcp://182.254.243.31:30001", "tcp://182.254.243.31:30002"],
+    app_id="simnow_client_test",
+    auth_code="0000000000000000",
+)
+```
+
+程序在 `Init()` 前按传入顺序为每个不同的地址调用一次 `RegisterFront`，实际连接由 CTP SDK 选择。此配置不改变断线处理策略。SimNow 标准环境与 7×24 环境应分别配置。已发布的 0.1.0 只支持传一个 `front_url`。
 
 ## SimNow 持仓与通知示例
 
@@ -172,13 +192,18 @@ if text:
 
 ## 安装与包内动态库
 
-Python 包版本和 CTP API 版本独立。**tqsdk-ctp2 0.1.0** 随包提供 **CTP 6.7.13**。每个 wheel 包含对应平台的交易库和行情库，当前账户使用交易库，行情仍由 TqSdk 提供。
+Python 包版本和 CTP API 版本独立，当前使用 **CTP 6.7.13**。从 **0.1.1** 起，每个平台按标准 CPython 3.10–3.14 分别编译和测试五个 wheel。pip 自动选择匹配的文件，例如 Python 3.10 使用 `cp310-cp310`，Python 3.14 使用 `cp314-cp314`。未覆盖自由线程版 CPython 或 PyPy。
 
-| wheel 目标平台 | 随包动态库 |
-|---|---|
-| macOS Intel（10.15+）、Apple Silicon（11+） | 两个保留签名及资源的 framework，包含 x86_64 和 arm64 |
-| Linux x86_64（glibc） | 两个 x86-64 ELF 共享库 |
-| Windows x86_64 | 两个 64 位 DLL |
+历史版本 0.1.0 使用 `cp39-abi3`。`cp39` 是当时选择的最低 CPython 版本，`abi3` 表示扩展采用[稳定 ABI](https://docs.python.org/3.14/c-api/stable.html#stable-application-binary-interface)。因此每个平台一个 wheel 就覆盖了当时测试的六个 Python 版本。仍在使用 CPython 3.9 的用户可安装 `tqsdk-ctp2==0.1.0`。
+
+| 目标平台 | 0.1.1 的 GitHub Actions 构建及 PyPI 发布 | 随包 CTP 库 |
+|---|---|---|
+| Linux x86_64（glibc 2.17+） | 是 | x86-64 ELF |
+| Windows x86_64 | 是 | 64 位 DLL |
+| macOS Apple Silicon（11+） | 是 | 原厂通用 framework |
+| macOS Intel（10.15+） | 仅保留本地构建 | 原厂通用 framework |
+
+已发布的 0.1.0 仍提供四个平台的 wheel。macOS 两个平台使用同一份带签名的厂商 framework，wheel 的架构标签同时取决于 Rust 扩展的编译目标。
 
 在当前 Python 环境中安装本地 wheel 并检查路径。以下操作无需开盘、登录或交易。
 
@@ -208,7 +233,7 @@ python -m pytest -q tests
 
 `scripts/check_wheel.py` 从安装包定位两个动态库并调用厂商的版本函数，不连接前置。离线端到端测试通过原版 TqApi、PyO3 和测试用 CTP 动态库验证报单、撤单、成交和持仓复查。此测试夹具在 macOS 和 Linux 使用 C++ 编译器及 Cargo 依赖中的 6.7.13 头文件。Windows 可运行相同的 wheel 加载检查。
 
-[构建工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/build.yml) 为四个平台各构建一个 wheel，并在每个平台用标准 CPython 3.9–3.14 逐版安装和加载测试。main 运行另做一次 SimNow 启动检查。[发布工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/publish.yml) 在发布 GitHub Release 时复用同一提交的已验证产物。配置及演练方法见[打包与发布说明](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/scripts/PACKAGING.md)。
+[构建工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/build.yml) 为上述三个 CI 平台各构建五个 wheel，每个 wheel 都在对应的 Python 版本上完成安装和加载测试。main 运行另做一次 SimNow 启动检查。[发布工作流](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/.github/workflows/publish.yml) 在发布 GitHub Release 时复用同一提交的已验证产物。配置及演练方法见[打包与发布说明](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/scripts/PACKAGING.md)。
 
 [SimNow 持仓示例](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow.py) 默认只读，账户凭据从环境变量读取。[手动交易验收工具](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/integration/simnow_orders.py) 与查询样例分开。仅当操作者在仓库根目录显式运行 `python -m integration.simnow_orders --execute` 时才会下模拟单。GitHub Actions 不调用此工具。
 
@@ -216,3 +241,7 @@ python -m pytest -q tests
 
 - SimNow 已验证限价报单、撤单、开平仓、成交消息及重新登录后的查仓。
 - 离线柜台覆盖部分成交、重复回报、旧查询、拒撤和拒单，以及组合第二腿、移仓、市场价格类型和分片结算单。新增指令尚未在 SimNow 或实盘验证。
+
+## 许可证
+
+本项目原创源码使用 [Apache License 2.0](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/LICENSE)。随包分发的 CTP SDK 动态库、头文件和 framework 资源保留厂商原有条款，详见 [NOTICE](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/NOTICE)。

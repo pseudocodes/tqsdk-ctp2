@@ -1,0 +1,8 @@
+tqsdk-ctp2
+Copyright 2026 tqsdk-ctp2 contributors
+
+The original tqsdk-ctp2 source code is licensed under the Apache License,
+Version 2.0. The bundled CTP SDK libraries, headers and framework resources
+in vendor/ctp (installed under tqsdk_ctp2/_vendor) remain subject to their
+vendor's terms. LicenseRef-CTP-SDK in the package metadata refers to those
+terms. The project's Apache license does not relicense these files.

@@ -31,10 +31,19 @@ class _Statements(dict):
 class TqCtp2(TqAccount):
     """Native CTP account. Passing it to TqApi starts the worker after TqAuth validation."""
 
-    def __init__(self, account_id, password, front_broker, front_url, app_id, auth_code,
-                 *, library_path=None, production_mode=True, timeout=45, user_product_info=""):
-        self._front = front_url
-        self._config = (front_url, front_broker, account_id, password, app_id, auth_code)
+    def __init__(self, account_id, password, front_broker, front_url=None, app_id=None, auth_code=None,
+                 *, front_addr=None, library_path=None, production_mode=True, timeout=45, user_product_info=""):
+        if front_url is None and front_addr is None:
+            raise TypeError("front_url or front_addr is required")
+        if front_url is not None and front_addr is not None:
+            raise TypeError("pass only one of front_url and front_addr")
+        if app_id is None or auth_code is None:
+            raise TypeError("app_id and auth_code are required")
+        from ._native import normalize_fronts
+        fronts = tuple(normalize_fronts(front_addr if front_addr is not None else front_url))
+        # Keep the account key used by existing single-front configurations.
+        self._front = fronts[0] if len(fronts) == 1 else fronts
+        self._config = (fronts, front_broker, account_id, password, app_id, auth_code)
         if not isinstance(user_product_info, str):
             raise TypeError("user_product_info must be a string")
         if not user_product_info.partition("\0")[0].isascii():
@@ -45,7 +54,7 @@ class TqCtp2(TqAccount):
         self._timeout = timeout
         self._running = False
         self.native_status = {"phase": "configured", "ready": False, "generation": 0}
-        super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=front_url)
+        super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=fronts[0])
         self._otg_capabilities = {"shfe_ine_combination": True}
         self._settlement_info = _Statements()
         self._query_tokens = count(1)
@@ -65,7 +74,8 @@ class TqCtp2(TqAccount):
         return self._account_id
 
     def _get_account_key(self):
-        return hashlib.sha256(json.dumps(["TqCtp2", self._broker_id, self._account_id, self._front]).encode()).hexdigest()
+        endpoints = self._front if isinstance(self._front, str) else sorted(self._front)
+        return hashlib.sha256(json.dumps(["TqCtp2", self._broker_id, self._account_id, endpoints]).encode()).hexdigest()
 
     def request_refresh(self):
         """Schedule or coalesce a full broker query. Inspect native_status.query_generation after wait_update."""

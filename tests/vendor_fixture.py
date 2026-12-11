@@ -13,7 +13,6 @@ from pathlib import Path
 
 BODIES = {
     "RegisterSpi": "spi = pSpi;",
-    "RegisterFront": "if (strcmp(pszFrontAddress, \"tcp://offline:1\")) abort();",
     "Init": "spi->OnFrontConnected();",
     "Release": "delete this;",
     "ReqAuthenticate": """
@@ -185,7 +184,7 @@ BODIES = {
         spi->OnRspQryTrade(&t,nullptr,nRequestID,true);return 0;"""
 }
 
-def build(out, *, forbid_trade_requests=False):
+def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1",)):
     project = Path(__file__).resolve().parents[1]
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version=1", "--locked"], cwd=project
@@ -201,6 +200,13 @@ def build(out, *, forbid_trade_requests=False):
     for decl in decls:
         name = re.search(r"(\w+)\s*\(", decl)[1]
         body = BODIES.get(name)
+        if name == "RegisterFront":
+            addresses = ", ".join(json.dumps(value) for value in expected_fronts)
+            body = (f"const char* expected[] = {{{addresses}}}; "
+                    f"if (registered_fronts >= {len(expected_fronts)} || "
+                    "strcmp(pszFrontAddress, expected[registered_fronts++])) abort();")
+        elif name == "Init":
+            body = f"if (registered_fronts != {len(expected_fronts)}) abort(); " + body
         if body is None:
             if name.startswith("Subscribe"): body = ""
             elif name == "GetTradingDay": body = 'return "20261211";'
@@ -214,7 +220,7 @@ def build(out, *, forbid_trade_requests=False):
         methods.append(decl+" override {"+body+"}")
     source = out/"trader.cpp"
     source.write_text('#include "ThostFtdcTraderApi.h"\n#include <cstdlib>\n#include <cstring>\n#include <limits>\n#include <chrono>\n'
-                      +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; bool logged_in=false,settlement_confirmed=false,order_fee_retried=false,commission_retried=false,rate_retried=false,placed=false,filled=false,cancel_attempted=false,statement_error_sent=false,statement_done=false; CThostFtdcOrderField mine{};\n'
+                      +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; int registered_fronts=0; bool logged_in=false,settlement_confirmed=false,order_fee_retried=false,commission_retried=false,rate_retried=false,placed=false,filled=false,cancel_attempted=false,statement_error_sent=false,statement_done=false; CThostFtdcOrderField mine{};\n'
                       +"""std::chrono::steady_clock::time_point previous_query{};
                           bool query_spacing_ok() {
                               auto now=std::chrono::steady_clock::now();
