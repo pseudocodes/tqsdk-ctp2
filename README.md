@@ -13,9 +13,20 @@ python -c "from importlib.metadata import version; from tqsdk_ctp2 import TqCtp2
 
 发布前，在已安装 Rust 的环境中，从当前仓库根目录运行 `python -m pip install .` 即可体验开发版。已有本地 wheel 时，见[安装与包内动态库](#安装与包内动态库)。
 
-## SimNow 7x24 只读查询示例
+## CTP 柜台查询
 
-下面的代码在一次登录中连续查多空保证金率、开平仓手续费、报撤单手续费和逐笔持仓。先在本机环境中设置 SimNow 凭据 `SIMNOW_USER_0`、`SIMNOW_PASS_0` 以及天勤凭据 `TQ_AUTH_USER`、`TQ_AUTH_PASS`。合约请换成当前挂牌的合约。示例按正常流程登录并确认结算，随后只调用查询接口，不发送报单或撤单请求。
+挂载 `TqCtp2` 后，以下同步查询方法会注册到当前 `TqApi` 实例。已有同名方法会保留，最后一个原生账户关闭时移除本包注册的方法。单账户可省略 `account=acct`，多账户需指定要查询的 `TqCtp2`。同一会话的查询共用 1.1 秒间隔，可以连续调用，无需手动 `sleep`。
+
+| 接口 | CTP 请求 | 返回值与使用场景 |
+|---|---|---|
+| `get_margin_rates(symbol)` | `ReqQryInstrumentMarginRate` | 普通期货的投机费率，优先取合约记录，缺少时取品种记录。返回 `[多仓按金额比例, 空仓按金额比例]`，不含每手固定额。同级记录冲突或柜台标记为相对费率时抛出 `Ctp2Error`。<br>需要每手固定额（`long_by_volume`、`short_by_volume`）、费率来源（`source_instrument`）或相对费率标志（`is_relative`）时，使用 `get_margin_rate_details(symbol, account=acct)`。 |
+| `get_commission_rates(symbol)` | `ReqQryInstrumentCommissionRate` | 返回开仓、平仓、平今手续费记录列表。每行的 `open_*`、`close_*`、`close_today_*` 分别按金额和手数计费。`by_money` 表示成交金额比例，`by_volume` 表示每手金额。 |
+| `get_order_commission_rates(symbol)` | `ReqQryInstrumentOrderCommRate` | 返回报单和撤单手续费记录列表，保留各行的 `hedge_flag`。`order_by_volume`、`cancel_by_volume`、`order_by_trade`、`cancel_by_trade` 分别对应柜台的 `OrderCommByVolume`、`OrderActionCommByVolume`、`OrderCommByTrade`、`OrderActionCommByTrade`。 |
+| `get_position_details(symbol=None)` | `ReqQryInvestorPositionDetail` | 返回逐笔持仓字典列表，包括合约、方向、开仓日期、成交号、数量、开仓价、盈亏和保证金。传合约只查该合约，省略合约查全账户，无持仓返回 `[]`。同一成交号的不同记录按回报顺序保留，不改变 `api.get_position()` 的汇总。 |
+
+### SimNow 7×24 连续调用示例
+
+先设置 SimNow 凭据 `SIMNOW_USER_0`、`SIMNOW_PASS_0` 和天勤凭据 `TQ_AUTH_USER`、`TQ_AUTH_PASS`，并将示例合约换成当前挂牌的合约。下面的程序正常登录并确认结算，随后依次执行四项查询，不报单、不撤单。
 
 ```python
 import os
@@ -36,27 +47,42 @@ symbol = "SHFE.cu2701"
 order_symbol = "CFFEX.IF2701"
 
 with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
-    # 1. 多仓、空仓按金额保证金率。返回的小数用百分比显示。
+    # 1. 多空保证金率
     long_rate, short_rate = api.get_margin_rates(symbol, account=acct)
     print(f"{symbol} 多仓 {long_rate:.2%}，空仓 {short_rate:.2%}")
 
-    # 2. 开仓、平仓、平今手续费。每行分别有按成交金额和按手数的两个分量。
+    # 2. 开仓、平仓、平今手续费
     for row in api.get_commission_rates(symbol, account=acct):
         print(row["scope"], "开仓", row["open_by_money"], row["open_by_volume"],
               "平仓", row["close_by_money"], row["close_by_volume"],
               "平今", row["close_today_by_money"], row["close_today_by_volume"])
 
-    # 3. 报单、撤单手续费。按柜台投保标志逐行读取，保留 ByVolume 和 ByTrade 两组值。
+    # 3. 报单和撤单手续费，按投保标志分别查看
     for row in api.get_order_commission_rates(order_symbol, account=acct):
         print(row["hedge_flag"], "报单", row["order_by_volume"], row["order_by_trade"],
               "撤单", row["cancel_by_volume"], row["cancel_by_trade"])
 
-    # 4. 省略合约查询全账户明细；传入 symbol 则只查该合约。无持仓时返回空列表。
+    # 4. 全账户逐笔持仓，只打印笔数
     lots = api.get_position_details(account=acct)
     print("全账户持仓明细笔数", len(lots))
 ```
 
-这些方法随 `TqCtp2` 挂载到当前 `api` 实例。单账户时可省略 `account=acct`，多账户时需显式指定。查询共用 1.1 秒间隔，调用之间无需自行 `sleep`。要查看每次查询的返回状态、耗时和实际 CTP 调用间隔，可运行[带计时的完整样例](examples/simnow_7x24_queries.py)。
+两种手续费查询适用于指定期货或挂牌期货组合。返回行中的 `symbol` 是请求的合约，`instrument_id` 是柜台回报的合约或品种，`scope` 为 `contract` 或 `product`。不同业务类型、投保类别和投资单元的费率分别保留，不应直接相加。无匹配费率会抛出 `Ctp2Error`，明确返回的零费率保留为零。未包含期权及做市商专用费率查询。
+
+报撤单手续费请求没有交易所字段。若回报中的 `exchange_id` 为空，接口保留原值，并查天勤挂牌合约目录核实归属。合约级记录核对合约代码，品种级记录核对整个品种，无法唯一确认时抛出异常。`resolved_exchange_id` 是核实后的交易所，`exchange_id_source` 标明来源为 `ctp` 或 `tqsdk_contract_metadata`。
+
+### 查询流控与跟踪
+
+在仓库根目录运行 `python examples/simnow_7x24_queries.py --trace` 可复现上述调用。[带计时的样例](examples/simnow_7x24_queries.py) 会逐项报告状态和耗时，单项失败后仍继续查询其余项。查询计时按会话独立，不限制报单或撤单。查询错误或超时不会返回半份明细，记录中的无效浮点值以 `None` 表示。
+
+1. [Python 查询入口](python/tqsdk_ctp2/api_queries.py) 为每次调用分配 token，将命令交给原生会话，并通过 `wait_update` 等待对应的 future。
+2. [会话状态机](src/state.rs) 在登录时初始创建一个单调时钟时间点 `next_query`。启动及复查的持仓、资金、委托和成交查询与[主动查询队列](src/queries.rs)共用它。主动查询只有在会话 Ready、无待处理复查、队首尚未发出且到达允许时间时才发送。
+3. 调用 CTP 方法返回后，统一按 `Instant::now() + QUERY_INTERVAL` 计算下次允许时间。返回 0 表示本地受理，随后按请求号等待对应类型的回报和末包。返回 -2 或 -3 时保留任务，待下一窗口用新的请求号重试。其他非零返回、柜台错误或超时按查询结果处理。
+4. 等待窗口期间，工作线程用 `crossbeam_channel::select!` 等待截止时间、命令和回调，仍可处理推送。回包完成后，Python 按 token 唤醒该调用。这个时钟只控制当前原生会话。
+
+`SIMNOW_QUERY.elapsed_s` 是一次 Python 方法从调用到返回的耗时。`--trace` 打开原生查询跟踪，`CTP_QUERY.gap_us` 是在 [CTP 调用边界](src/gateway.rs) 用单调时钟测得的相邻请求起点间隔（微秒，首次为空），`rc` 是本地 CTP 返回码。它们不表示服务器收到请求时的时间，也不能用 `rc=0` 单独判断查询成功。
+
+## 账户初始化
 
 如柜台要求填写用户端产品信息，可传关键字参数 `user_product_info="mydesk"`，默认为空字符串。认证请求和登录请求均填写同一个 `UserProductInfo`。CTP 6.7.13 的字段为 `char[11]`，只接受 ASCII 产品标识，最多写入前 10 字节并保留结尾的 `\0`，输入中的第一个 `\0` 结束字符串。账号、密码、AppID 和 AuthCode 仍按原规则校验。
 
@@ -130,54 +156,7 @@ assert md_symbol(symbol) == "SHFE.au2610-au2704"
 
 转换使用 TqSdk 3.10.6 的 [translator](https://github.com/shinnytech/tqsdk-python/blob/3.10.6/tqsdk/translator.py)。同品种前缀是 `SP`，跨品种是 `SPC`。其他交易所的挂牌代码保持原样。行情订阅和品种查询继续由上游处理。
 
-### 从原版 TqApi 查询保证金率
-
-`TqCtp2` 挂载时只给当前 `TqApi` 实例注册同步查询方法。保留 `from tqsdk import TqApi`，不需要额外账号、预下单或另一套 API。已有同名方法会保留，最后一个原生账户关闭时移除本包注册的方法。
-
-```python
-# 已使用 TqApi(account=acct, auth=...) 建立会话。在同步策略中调用。
-long_rate, short_rate = api.get_margin_rates("SHFE.cu2701")
-detail = api.get_margin_rate_details("SHFE.cu2701", account=acct)
-```
-
-`get_margin_rates(symbol, account=None)` 返回普通期货合约的投机多仓、空仓按金额保证金率，单位为小数。多账户时需指定已挂载的 `TqCtp2`。每次查询均使用该账户的 `ReqQryInstrumentMarginRate`，和持仓、结算单查询共用流控。不会因查询失败改用行情估算值。
-
-明细另含 `long_by_volume`、`short_by_volume`（每手固定额）、`is_relative` 和 `source_instrument`（柜台回报的合约或品种）。两个按金额比例不能代表含固定额时的全部保证金占用。如果柜台明确标记 `IsRelative`，简洁接口会提示改查明细，明细保留柜台原值。该接口不推算期权卖方保证金或组合抵扣。
-
-### 查询合约手续费、报撤单手续费和逐笔持仓
-
-完整调用见[SimNow 7x24 只读查询示例](#simnow-7x24-只读查询示例)。若只关心一个合约，可用 `api.get_position_details("SHFE.cu2701", account=acct)` 缩小持仓明细的查询范围。
-
-| 方法 | CTP 请求 | 返回值 |
-|---|---|---|
-| `get_commission_rates` | `ReqQryInstrumentCommissionRate` | 开仓、平仓、平今的 `open_*`、`close_*`、`close_today_*`。后缀 `by_money` 是成交金额比例，`by_volume` 是每手金额。 |
-| `get_order_commission_rates` | `ReqQryInstrumentOrderCommRate` | `order_by_volume`、`cancel_by_volume`、`order_by_trade`、`cancel_by_trade` 分别对应柜台的 `OrderCommByVolume`、`OrderActionCommByVolume`、`OrderCommByTrade`、`OrderActionCommByTrade`。保留每行的投保标志。 |
-| `get_position_details` | `ReqQryInvestorPositionDetail` | 柜台逐笔明细，包括合约、方向、投保标志、开仓日、成交号、数量、开仓价、平仓量、盈亏、保证金、投资单元和组合代码。省略合约时读取所选账户的全部明细，无持仓返回 `[]`。 |
-
-三个方法均返回字典列表。手续费查询针对指定期货或挂牌期货组合。费率行的 `symbol` 是请求的合约，`instrument_id` 保留柜台实际返回的合约或品种，`scope` 对应 `contract` 或 `product`。不同业务类型、投保类别和投资单元的行分别保留，不应把各行直接相加。无匹配费率会抛出 `Ctp2Error`，柜台明确返回的零值保留为零。报撤单手续费的请求结构没有交易所字段。若回报的 `exchange_id` 为空，接口保留该原值，按天勤挂牌合约目录核验：合约级记录须确认具体代码唯一，品种级记录须确认该品种仅属一个交易所。无法唯一确认时抛出异常。
-
-报撤单费率行另有 `resolved_exchange_id` 和 `exchange_id_source`，后者为 `ctp` 或 `tqsdk_contract_metadata`。未包含期权及做市商专用费率查询。
-
-逐笔持仓按回报顺序返回，即使成交号相同也保留独立记录。`volume`、`close_volume`、`time_first_volume` 分别保留 CTP 同名字段的数量口径。查询不改动 `api.get_position()` 的实时汇总。每个 CTP 会话共用一个查询限流器。初始化和复查的持仓、资金、委托、成交，以及保证金率、手续费、持仓明细、结算单查询之间均至少间隔 1.1 秒；即使立即返回 -2 或 -3，重试也占用这个间隔。多个接口连用时无需自行 sleep。该间隔不作用于报单或撤单，也不协调其他会话或进程。收到查询末包后才交付结果，错误或超时不会返回半份明细。无效浮点值以 `None` 表示。
-
-### 在 SimNow 7×24 连续查询
-
-[只读样例](examples/simnow_7x24_queries.py) 固定连接 `tcp://182.254.243.31:40001`。从环境读取 `SIMNOW_USER_0`、`SIMNOW_PASS_0`、`TQ_AUTH_USER`、`TQ_AUTH_PASS`，通过原版 TqApi 调用四个同步查询。可以替换为当前挂牌的期货合约。
-
-```sh
-.venv/bin/python examples/simnow_7x24_queries.py --trace --symbol SHFE.cu2701 --order-symbol CFFEX.IF2701
-```
-
-样例不在调用之间 sleep。输出包含多空保证金率、两类费率的行数及首行数值、持仓明细的行数，不输出逐笔持仓或账号。某个查询失败时仍继续执行其余查询，进程以非零状态提示本轮未全部成功。
-
-1. [Python 查询入口](python/tqsdk_ctp2/api_queries.py) 为每次调用分配 token，将命令交给原生会话，并通过 `wait_update` 等待对应的 future。
-2. [会话状态机](src/state.rs) 在登录时初始创建一个单调时钟时间点 `next_query`。启动及复查的持仓、资金、委托和成交查询与[主动查询队列](src/queries.rs)共用它。主动查询只有在会话 Ready、无待处理复查、队首尚未发出且到达允许时间时才发送。
-3. 调用 CTP 方法返回后，统一按 `Instant::now() + QUERY_INTERVAL` 计算下次允许时间。返回 0 表示本地受理，随后按请求号等待对应类型的回报和末包。返回 -2 或 -3 时保留任务，待下一窗口用新的请求号重试。其他非零返回、柜台错误或超时按查询结果处理。
-4. 等待窗口期间，工作线程用 `crossbeam_channel::select!` 等待截止时间、命令和回调，仍可处理推送。回包完成后，Python 按 token 唤醒该调用。这个时钟只控制当前原生会话。
-
-`SIMNOW_QUERY.elapsed_s` 是一次 Python 方法从调用到返回的耗时。`--trace` 打开原生查询跟踪，`CTP_QUERY.gap_us` 是在 [CTP 调用边界](src/gateway.rs) 用单调时钟测得的相邻请求起点间隔（微秒，首次为空），`rc` 是本地 CTP 返回码。它们不表示服务器收到请求时的时间，也不能用 `rc=0` 单独判断查询成功。
-
-### 按交易日查询结算单
+## 按交易日查询结算单
 
 账户就绪后，在同步策略代码中调用 TqSdk 3.10.6 的 [get_settlement_info](https://github.com/shinnytech/tqsdk-python/blob/3.10.6/tqsdk/api.py#L1187-L1231)。参数是八位整数交易日，返回柜台原始文本，可继续交给上游解析器。
 
