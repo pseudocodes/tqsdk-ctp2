@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+[project]
+name = "tqsdk-ctp2"
+dynamic = ["version"]
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["tqsdk==3.10.6"]
+description = "Native CTP account and order execution for TqSdk"
+[tool.maturin]
+python-source = "python"
+module-name = "tqsdk_ctp2._native"
+features = ["extension-module"]
+
+include = [
+    { path = "6.7.13/**/*", from = "out-dir", to = "tqsdk_ctp2/_vendor/" },
+    { path = "vendor/ctp/6.7.13/**/*", format = "sdist" },
+]
+exclude = ["dist/**", ".github/**", ".venv/**", ".env", "**/__pycache__/**", "**/*.pyc"]
+locked = true
+strip = true
+
+[tool.maturin.target.x86_64-apple-darwin]
+macos-deployment-target = "10.15"
+
+[tool.maturin.target.aarch64-apple-darwin]
+macos-deployment-target = "11.0"
+
+# The generated Rust SBOM embeds the root crate's absolute file URL.
+[tool.maturin.sbom]
+rust = false

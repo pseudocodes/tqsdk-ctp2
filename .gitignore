@@ -1,0 +1,14 @@
+/target/
+/dist/
+/.venv/
+__pycache__/
+.pytest_cache/
+*.so
+*.pyd
+.env
+*.con
+
+
+!/vendor/ctp/6.7.13/linux-x86_64/*.so
+/.github/modernize/
+.DS_Store
