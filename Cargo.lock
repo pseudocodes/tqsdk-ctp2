@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "tqsdk-ctp2"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "ctp2rs",

@@ -37,6 +37,7 @@ fn order_row(r: &CThostFtdcOrderField) -> Value {
     json!({
         "exchange":txt(&r.ExchangeID),"instrument":txt(&r.InstrumentID),"sys_id":txt(&r.OrderSysID),
         "day":txt(&r.TradingDay),"front":r.FrontID,"session":r.SessionID,"reference":txt(&r.OrderRef),"direction":ch(r.Direction),
+        "unit":txt(&r.InvestUnitID),"hedge":flag(r.CombHedgeFlag[0]),
         "offset":ch(r.CombOffsetFlag[0]),"offset2":ch(r.CombOffsetFlag[1]),"swap":r.IsSwapOrder != 0,"status":ch(r.OrderStatus),"price":num(r.LimitPrice),
         "volume":r.VolumeTotalOriginal,"left":r.VolumeTotal,"traded":r.VolumeTraded,
         "price_type":ch(r.OrderPriceType),"time_condition":ch(r.TimeCondition),"volume_condition":ch(r.VolumeCondition),
@@ -197,15 +198,39 @@ impl TraderSpi for Spi {
             "hedge":ch(r.HedgeFlag),"unit":txt(&r.InvestUnitID),"date":ch(r.PositionDate),
             "opened":r.OpenVolume,"closed":r.CloseVolume,"quantity":r.Position,"today":r.TodayPosition,"yd":r.YdPosition,"margin":num(r.UseMargin),
             "open_cost":num(r.OpenCost),"position_cost":num(r.PositionCost),"position_profit":num(r.PositionProfit),
-            "long_frozen":r.LongFrozen,"short_frozen":r.ShortFrozen
+            "long_frozen":r.LongFrozen,"short_frozen":r.ShortFrozen,"strike_frozen":r.StrikeFrozen,
+            "close_profit":num(r.CloseProfit)
         })
     );
+    fn on_rsp_qry_broker_trading_params(
+        &mut self,
+        row: Option<&CThostFtdcBrokerTradingParamsField>,
+        error: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        let row = row
+            .filter(|r| {
+                self.broker_matches(&r.BrokerID)
+                    && (txt(&r.InvestorID).is_empty() || txt(&r.InvestorID) == self.investor)
+                    && matches!(txt(&r.CurrencyID).as_str(), "" | "CNY")
+            })
+            .map(|r| json!({"algorithm":flag(r.Algorithm)}));
+        self.send(SpiEvent::Reply(
+            Phase::TradingParams,
+            id,
+            last,
+            err(error),
+            row,
+        ));
+    }
     reply!(
         on_rsp_qry_trading_account,
         CThostFtdcTradingAccountField,
         Funds,
         |r| json!({
-            "currency":txt(&r.CurrencyID),"pre_balance":num(r.PreBalance),"ctp_balance":num(r.Balance),
+            "currency":txt(&r.CurrencyID),"pre_balance":num(r.PreBalance),
+            "static_balance":num(r.PreBalance-r.PreCredit-r.PreMortgage+r.Mortgage-r.Withdraw+r.Deposit),"ctp_balance":num(r.Balance),
             "ctp_available":num(r.Available),"deposit":num(r.Deposit),"withdraw":num(r.Withdraw),
             "margin":num(r.CurrMargin),"frozen_margin":num(r.FrozenMargin),"commission":num(r.Commission),
             "frozen_commission":num(r.FrozenCommission),"frozen_premium":num(r.FrozenCash),
@@ -480,6 +505,15 @@ impl Driver for Gateway<'_> {
                 req_qry_investor_position
             ),
             Phase::Funds => query!(CThostFtdcQryTradingAccountField, req_qry_trading_account),
+            Phase::TradingParams => {
+                let mut q = CThostFtdcQryBrokerTradingParamsField::default();
+                q.BrokerID.set_str(&c.broker);
+                q.InvestorID.set_str(&c.user);
+                q.CurrencyID.set_str("CNY");
+                self.trace_query("req_qry_broker_trading_params", id, || {
+                    api.req_qry_broker_trading_params(&mut q, id)
+                })
+            }
             Phase::Orders => query!(CThostFtdcQryOrderField, req_qry_order),
             Phase::Trades => query!(CThostFtdcQryTradeField, req_qry_trade),
             _ => unreachable!(),
@@ -532,6 +566,6 @@ pub fn run(
         out,
         commands,
         c.timeout,
-        state::QUERY_INTERVAL,
+        state::QUERY_POLL,
     )
 }

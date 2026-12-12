@@ -1,10 +1,12 @@
 //! Single writer for the initial account cut. Native callbacks never publish partial rows.
+use crate::pacing::QueryPacer;
 use crossbeam_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-// Shared by all broker reads in one logged-in TraderApi session.
-pub const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
+// Minimum spacing before any flow-control feedback from the SDK.
+pub const QUERY_POLL: Duration = Duration::from_millis(10);
+const MARK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -14,9 +16,9 @@ pub enum Phase {
     Settlement,
     Positions,
     Funds,
+    TradingParams,
     Orders,
     Trades,
-    Ready,
 }
 impl Phase {
     pub fn name(self) -> &'static str {
@@ -27,9 +29,9 @@ impl Phase {
             Self::Settlement => "settlement_confirm",
             Self::Positions => "positions",
             Self::Funds => "funds",
+            Self::TradingParams => "trading_params",
             Self::Orders => "orders",
             Self::Trades => "trades",
-            Self::Ready => "ready",
         }
     }
     fn next(self) -> Self {
@@ -40,16 +42,15 @@ impl Phase {
             Login => Settlement,
             Settlement => Positions,
             Positions => Funds,
-            Funds => Orders,
+            Funds | TradingParams => Orders,
             Orders => Trades,
-            Trades => Ready,
-            Ready => Positions,
+            Trades => unreachable!("the initial cut ends at Trades"),
         }
     }
     pub(crate) fn query(self) -> bool {
         matches!(
             self,
-            Self::Positions | Self::Funds | Self::Orders | Self::Trades
+            Self::Positions | Self::Funds | Self::TradingParams | Self::Orders | Self::Trades
         )
     }
 }
@@ -97,6 +98,150 @@ impl Rows {
         }
     }
 }
+// QUICK needs one consistent opening cut. After it is published the
+// runtime cannot transition back into the order/trade history phases.
+fn bootstrap<D: Driver>(
+    d: &D,
+    incoming: &Receiver<SpiEvent>,
+    stop: &Receiver<()>,
+    out: &Sender<Value>,
+    timeout: Duration,
+    gap: Duration,
+) -> Result<Option<(crate::book::Book, i32, QueryPacer)>, String> {
+    use Phase::*;
+    let mut book = crate::book::Book::default();
+    let mut phase = Connect;
+    let mut id = 0i32;
+    let mut pace = QueryPacer::new(gap);
+    let deadline = pace.next + timeout;
+    let mut rows = Rows::default();
+    let mut dirty = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut params_requested = false;
+    loop {
+        if out
+            .send(json!({"kind":"phase","phase":phase.name()}))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let mut accepted = phase == Connect;
+        if !accepted {
+            id = id
+                .checked_add(1)
+                .filter(|v| *v < 1_000_000_000)
+                .ok_or("request id exhausted")?;
+        }
+        loop {
+            if stop.try_recv().is_ok() {
+                return Ok(None);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("CTP {} timed out", phase.name()));
+            }
+            if !accepted && now >= pace.next {
+                let rc = d.request(phase, id);
+                if phase.query() {
+                    pace.record(rc, Instant::now());
+                }
+                match rc {
+                    0 => accepted = true,
+                    -2 | -3 if phase.query() => (), // Same request ID, deferred by the pacer.
+                    _ if phase == TradingParams => break,
+                    _ => return Err(format!("CTP {} local return {rc}", phase.name())),
+                }
+            }
+            let wake = if accepted {
+                deadline
+            } else {
+                pace.next.min(deadline)
+            };
+            let ev = crossbeam_channel::select! {
+                recv(stop)->_=>return Ok(None),
+                recv(incoming)->v=>v.map_err(|_|"CTP callback stream closed")?,
+                default(wake.saturating_duration_since(Instant::now()))=>continue
+            };
+            match ev {
+                SpiEvent::Connected if phase == Connect => break,
+                SpiEvent::Disconnected(code) => {
+                    return Err(format!(
+                        "CTP disconnected during {} (reason {})",
+                        phase.name(),
+                        code
+                    ))
+                }
+                SpiEvent::Order(_) => dirty |= phase.query(),
+                SpiEvent::Trade(t) => {
+                    seen.insert(crate::book::trade_key("", &t));
+                    dirty |= phase.query();
+                }
+                SpiEvent::Error(n, code) if accepted && n == id && code != 0 => {
+                    if phase == TradingParams {
+                        book.valuation.algorithm = None;
+                        break;
+                    }
+                    return Err(format!("CTP {} ErrorID={code}", phase.name()));
+                }
+                SpiEvent::Reply(p, n, last, code, row) if accepted && p == phase && n == id => {
+                    if code != 0 {
+                        if p == TradingParams {
+                            book.valuation.algorithm = None;
+                            break;
+                        }
+                        return Err(format!("CTP {} ErrorID={code}", phase.name()));
+                    }
+                    if let Some(v) = row {
+                        match p {
+                            TradingParams => {
+                                book.valuation.algorithm =
+                                    crate::book::s(&v, "algorithm").chars().next()
+                            }
+                            Login => book.login(&v)?,
+                            _ => rows.add(p, v),
+                        }
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                _ => (),
+            }
+        }
+        if phase == Login && (book.day.len() != 8 || !book.day.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("CTP login returned no valid trading day".into());
+        }
+        phase = match phase {
+            Funds if !params_requested => {
+                params_requested = true;
+                TradingParams
+            }
+            Trades => {
+                let covered = seen.iter().all(|k| {
+                    rows.trades
+                        .iter()
+                        .any(|t| crate::book::trade_key("", t) == *k)
+                });
+                if !dirty && covered && turnover_consistent(&rows.positions, &rows.trades, false) {
+                    book.initialize(rows)?;
+                    return Ok(Some((book, id, pace)));
+                }
+                rows = Rows::default();
+                dirty = false;
+                Positions
+            }
+            _ => phase.next(),
+        };
+    }
+}
+
+fn runtime_snapshot(book: &mut crate::book::Book, queries: &crate::queries::Queries) -> Value {
+    let mut snapshot = book.publish();
+    snapshot["query_stats"] = queries.stats();
+    snapshot
+}
+
 pub fn drive<D: Driver>(
     d: &D,
     incoming: &Receiver<SpiEvent>,
@@ -106,84 +251,43 @@ pub fn drive<D: Driver>(
     timeout: Duration,
     gap: Duration,
 ) -> Result<(), String> {
-    use Phase::*;
-    let phase_msg = |p: Phase| {
-        let _ = out.send(json!({"kind":"phase","phase":p.name()}));
+    use crate::queries::{Queries, Refresh};
+    let Some((mut book, mut id, mut pace)) = bootstrap(d, incoming, stop, out, timeout, gap)?
+    else {
+        return Ok(());
     };
-    let mut phase = Connect;
-    phase_msg(phase);
-    let mut id = 0i32;
     let mut command_id = 1_000_000_000i32;
-    let mut scheduled: Option<Instant> = None;
-    let mut inflight = false;
-    let mut deadline = Instant::now() + timeout;
-    let mut next_query = Instant::now();
-    let mut rows = Rows::default();
-    let mut dirty = false;
-    let mut day = String::new();
-    let mut book = crate::book::Book::default();
-    let mut startup_fills = std::collections::HashSet::new();
-    let mut reads = crate::queries::Queries::default();
-    let mut deferred_refresh = false;
+    let mut reads = Queries::default();
+    if out.send(runtime_snapshot(&mut book, &reads)).is_err() {
+        return Ok(());
+    }
+    let mut next_mark = Instant::now() + MARK_INTERVAL;
     loop {
         if stop.try_recv().is_ok() {
             return Ok(());
         }
         let now = Instant::now();
-        reads.tick(
-            d,
-            phase == Ready && !deferred_refresh,
-            &mut next_query,
-            gap,
-            &mut id,
-            out,
-        )?;
-        if deferred_refresh && phase == Ready && !reads.inflight() {
-            deferred_refresh = false;
-            phase = Positions;
-            deadline = now + timeout;
-            dirty = false;
-            rows = Rows::default();
-            phase_msg(phase);
-            scheduled = Some(next_query.max(now));
-        }
-        if phase != Ready && now >= deadline {
-            return Err(format!("CTP {} timed out", phase.name()));
-        }
-        if scheduled.is_some_and(|t| now >= t) {
-            scheduled = None;
-            id = id
-                .checked_add(1)
-                .filter(|v| *v < 1_000_000_000)
-                .ok_or("request id exhausted")?;
-            let rc = d.request(phase, id);
-            if phase.query() {
-                next_query = Instant::now() + gap;
+        if now >= next_mark {
+            if let Some(marks) = book.valuation.refresh_quotes() {
+                if out.send(json!({"kind":"mark","marks":marks})).is_err() {
+                    return Ok(());
+                }
             }
-            if phase.query() && matches!(rc, -2 | -3) {
-                scheduled = Some(next_query);
-            } else if rc != 0 {
-                return Err(format!("CTP {} local return {}", phase.name(), rc));
-            } else {
-                inflight = true;
-            }
+            next_mark = Instant::now() + MARK_INTERVAL;
         }
-        let wait = if phase == Ready {
-            Duration::from_secs(3600)
-        } else {
-            scheduled
-                .unwrap_or(deadline)
-                .min(deadline)
-                .saturating_duration_since(Instant::now())
-        };
-        let wait = reads.wake(phase == Ready, next_query).map_or(wait, |t| {
-            wait.min(t.saturating_duration_since(Instant::now()))
-        });
+        reads.tick(d, book.trade_count(), &mut pace, &mut id, out)?;
+        let wake = reads
+            .wake(pace.next)
+            .map_or(next_mark, |t| t.min(next_mark));
+        let wait = wake.saturating_duration_since(Instant::now());
         let ev = crossbeam_channel::select! {
             recv(stop)->_=>return Ok(()),
             recv(commands)->v=>{
                 let p=v.map_err(|_| "native command channel closed")?;
-                if !book.initialized{return Err("command before account initialization".into());}
+                if p["aid"]=="market" {
+                    book.valuation.feed(&p["quotes"]);
+                    continue;
+                }
                 if p["aid"]=="qry_rows" {
                     use crate::{book::s,query_rows::{RowKind,RowQuery}};
                     let kind=RowKind::parse(s(&p,"query")).ok_or("unknown row query")?;
@@ -205,11 +309,7 @@ pub fn drive<D: Driver>(
                     continue;
                 }
                 if p["aid"]=="refresh" {
-                    if reads.inflight(){deferred_refresh=true;continue}
-                    if phase==Ready {
-                        phase=Positions;deadline=Instant::now()+timeout;dirty=false;rows=Rows::default();
-                        phase_msg(phase);scheduled=Some(next_query.max(Instant::now()));
-                    }
+                    reads.refresh(Instant::now());
                     continue;
                 }
                 dispatch_command(&mut command_id,&mut book,d,p,out)?;
@@ -220,39 +320,23 @@ pub fn drive<D: Driver>(
         };
         match ev {
             SpiEvent::Records(kind, req, last, code, row) => {
-                reads.records_reply(kind, req, last, code, row, out);
-                continue;
+                reads.records_reply(kind, req, last, code, row, out)
             }
-            SpiEvent::Margin(req, last, code, row) => {
-                reads.margin_reply(req, last, code, row, out);
-                continue;
-            }
+            SpiEvent::Margin(req, last, code, row) => reads.margin_reply(req, last, code, row, out),
             SpiEvent::Statement(req, last, code, part) => {
-                reads.statement_reply(req, last, code, part, out);
-                continue;
+                reads.statement_reply(req, last, code, part, out)
             }
-            SpiEvent::Error(req, code) if reads.error(req, code, out) => continue,
-            SpiEvent::Connected if phase == Connect => phase = Authenticate,
-            SpiEvent::Connected => continue,
-            // Never continue using an old session as a synchronized account.
+            SpiEvent::Connected => (),
             SpiEvent::Disconnected(code) => {
-                return Err(format!(
-                    "CTP disconnected during {} (reason {})",
-                    phase.name(),
-                    code
-                ))
-            }
-            SpiEvent::Error(n, code) if inflight && n == id && code != 0 => {
-                return Err(format!("CTP {} ErrorID={}", phase.name(), code))
+                return Err(format!("CTP disconnected during ready (reason {code})"))
             }
             SpiEvent::Error(req, code) => {
-                if code != 0 {
+                if code != 0 && !reads.error(req, code, out) {
                     if let Some((client, cancel)) = book.requests.get(&req).cloned() {
                         book.error(&client, cancel, req, code, &format!("CTP ErrorID={code}"));
-                        let _ = out.send(book.publish());
+                        let _ = out.send(runtime_snapshot(&mut book, &reads));
                     }
                 }
-                continue;
             }
             SpiEvent::Reject(req, r, cancel, code, message) => {
                 book.reject_ref(
@@ -265,146 +349,92 @@ pub fn drive<D: Driver>(
                         if cancel { "cancel" } else { "insert" }
                     ),
                 );
-                if book.initialized {
-                    let _ = out.send(book.publish());
-                }
-                continue;
+                let _ = out.send(runtime_snapshot(&mut book, &reads));
             }
-            event @ (SpiEvent::Order(_) | SpiEvent::Trade(_)) => {
-                if book.initialized {
-                    match event {
-                        SpiEvent::Order(o) => book.order(o, false)?,
-                        SpiEvent::Trade(t) => {
-                            if !book.trade(t, true)? {
-                                continue;
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                    let _ = out.send(book.publish());
-                } else if let SpiEvent::Trade(t) = event {
-                    startup_fills.insert(crate::book::trade_key("", &t));
-                }
-                if reads.inflight() {
-                    deferred_refresh = true;
-                    continue;
-                }
-                if phase == Ready {
-                    deadline = Instant::now() + timeout;
-                    phase = Positions;
-                    rows = Rows::default();
-                    dirty = false;
-                } else {
-                    if phase.query() {
-                        dirty = true;
-                    }
-                    continue;
+            SpiEvent::Order(o) => {
+                book.order(o, false)?;
+                reads.funds(Instant::now());
+                let _ = out.send(runtime_snapshot(&mut book, &reads));
+            }
+            SpiEvent::Trade(t) => {
+                if book.trade(t, true)? {
+                    reads.refresh(Instant::now());
+                    let _ = out.send(runtime_snapshot(&mut book, &reads));
                 }
             }
             SpiEvent::Reply(p, n, last, err, row) => {
-                if !inflight || p != phase || n != id {
+                let Some(result) = reads.reply(p, n, last, err, row, out) else {
                     continue;
-                }
-                if err != 0 {
-                    return Err(format!("CTP {} ErrorID={}", p.name(), err));
-                }
-                if let Some(v) = row {
-                    if p == Login {
-                        book.login(&v)?;
-                        day = v["day"].as_str().unwrap_or_default().into();
-                    } else {
-                        rows.add(p, v);
-                    }
-                }
-                if !last {
-                    continue;
-                }
-                if p == Login && (day.len() != 8 || !day.bytes().all(|b| b.is_ascii_digit())) {
-                    return Err("CTP login returned no valid trading day".into());
-                }
-                inflight = false;
-                if p == Trades {
-                    if !book.initialized
-                        && (dirty
-                            || !startup_fills.iter().all(|k| {
-                                rows.trades
-                                    .iter()
-                                    .any(|t| crate::book::trade_key("", t) == *k)
-                            })
-                            || !startup_consistent(&rows))
-                    {
-                        dirty = false;
-                        rows = Rows::default();
-                        phase = Positions;
-                    } else {
-                        book.refresh(std::mem::take(&mut rows))?;
-                        let confirm = book.audit(!dirty);
-                        if out.send(book.publish()).is_err() {
-                            return Ok(());
+                };
+                match result.kind {
+                    Refresh::Positions => {
+                        if book.position_end(result.rows, result.pair, result.trades_at_send)? {
+                            reads.confirm_positions(Instant::now());
                         }
-                        if dirty || confirm {
-                            dirty = false;
-                            phase = Positions;
-                        } else {
-                            phase = Ready;
+                    }
+                    Refresh::Funds => {
+                        if result.rows.is_empty() {
+                            let _=out.send(json!({"kind":"refresh_error","query":"funds","error":"CTP funds query returned no account"}));
                             continue;
                         }
+                        book.funds_end(result.rows, result.pair);
                     }
-                } else {
-                    phase = phase.next();
+                }
+                if out.send(runtime_snapshot(&mut book, &reads)).is_err() {
+                    return Ok(());
                 }
             }
         }
-        phase_msg(phase);
-        scheduled = Some(if phase.query() {
-            next_query.max(Instant::now())
-        } else {
-            Instant::now()
-        });
     }
 }
-
 // Opening and closing turnover by side, hedge and unit protects the initial baseline.
 // Querying trade history again cannot make an already delivered fill new.
-fn startup_consistent(r: &Rows) -> bool {
-    use crate::book::{n, s, trade_key};
+pub(crate) fn turnover_consistent<'a>(
+    positions: &[Value],
+    trades: impl IntoIterator<Item = &'a Value>,
+    initialized: bool,
+) -> bool {
+    use crate::book::{key, n, s, trade_key};
     use std::collections::{BTreeMap, HashSet};
     let mut expected = BTreeMap::new();
     let mut actual = BTreeMap::new();
     let mut seen = HashSet::new();
-    let key = |v: &Value, long: bool| {
-        (
-            s(v, "exchange").to_string(),
-            s(v, "instrument").to_string(),
-            s(v, "hedge").to_string(),
-            s(v, "unit").to_string(),
-            long,
-        )
+    // A CZCE closing report can be split across speculation and other
+    // groups. The original hedge label alone cannot reconcile that split.
+    // Actual remaining quantities are still checked per key in Book.
+    let turnover_key = |v: &Value, long: bool| {
+        let mut id = key(v, long);
+        if id.0 == "CZCE" {
+            id.2.clear();
+        }
+        id
     };
-    for row in &r.positions {
+    for row in positions {
         if s(row, "instrument").contains('&') {
             continue;
         }
         let e = expected
-            .entry(key(row, s(row, "direction") == "2"))
+            .entry(turnover_key(row, s(row, "direction") == "2"))
             .or_insert((0, 0));
         e.0 += n(row, "opened");
         e.1 += n(row, "closed");
     }
-    for t in &r.trades {
+    for t in trades {
         if s(t, "instrument").contains('&') || !seen.insert(trade_key("", t)) {
             continue;
         }
         let open = s(t, "offset") == "0";
         let long = (s(t, "direction") == "0") == open;
-        let e = actual.entry(key(t, long)).or_insert((0, 0));
+        let e = actual.entry(turnover_key(t, long)).or_insert((0, 0));
         if open {
             e.0 += n(t, "volume");
         } else {
             e.1 += n(t, "volume");
         }
     }
-    actual.retain(|_, v| *v != (0, 0));
+    // After startup a fully closed side may be omitted. Book also verifies
+    // both live buckets are flat and that no known fill is missing.
+    actual.retain(|k, v| *v != (0, 0) && (!initialized || expected.contains_key(k) || v.0 > v.1));
     expected.retain(|_, v| *v != (0, 0));
     actual == expected
 }
@@ -470,3 +500,7 @@ fn dispatch_command<D: Driver>(
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod schedule_tests;

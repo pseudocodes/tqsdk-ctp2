@@ -10,7 +10,8 @@ from tqsdk.tradeable.tradeable import Tradeable
 
 from .libraries import trader_library
 from .symbols import ctp_symbol
-from .snapshot import snapshot
+from .snapshot import snapshot, mark_diff
+from .market import MarketBridge
 from .notify import TradeNotifications
 
 
@@ -29,18 +30,18 @@ class _Statements(dict):
 
 
 class TqCtp2(TqAccount):
-    """Native CTP account. Passing it to TqApi starts the worker after TqAuth validation."""
+    """Native CTP account. Passing it to TqApi starts the worker after TqAuth validation.
 
-    def __init__(self, account_id, password, front_broker, front_url=None, app_id=None, auth_code=None,
-                 *, front_addr=None, library_path=None, production_mode=True, timeout=45, user_product_info=""):
-        if front_url is None and front_addr is None:
-            raise TypeError("front_url or front_addr is required")
-        if front_url is not None and front_addr is not None:
-            raise TypeError("pass only one of front_url and front_addr")
+    Pass a tcp://host:port string, comma-separated addresses, list or tuple
+    as front_url (the fourth TqCtp argument).
+    """
+
+    def __init__(self, account_id, password, front_broker, front_url, app_id, auth_code,
+                 *, library_path=None, production_mode=True, timeout=45, user_product_info=""):
         if app_id is None or auth_code is None:
             raise TypeError("app_id and auth_code are required")
         from ._native import normalize_fronts
-        fronts = tuple(normalize_fronts(front_addr if front_addr is not None else front_url))
+        fronts = tuple(normalize_fronts(front_url))
         # Keep the account key used by existing single-front configurations.
         self._front = fronts[0] if len(fronts) == 1 else fronts
         self._config = (fronts, front_broker, account_id, password, app_id, auth_code)
@@ -54,7 +55,7 @@ class TqCtp2(TqAccount):
         self._timeout = timeout
         self._running = False
         self.native_status = {"phase": "configured", "ready": False, "generation": 0}
-        super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=fronts[0])
+        super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=",".join(fronts))
         self._otg_capabilities = {"shfe_ine_combination": True}
         self._settlement_info = _Statements()
         self._query_tokens = count(1)
@@ -70,6 +71,11 @@ class TqCtp2(TqAccount):
         pass  # front/broker were supplied by the caller, no OTG address discovery
 
     @property
+    def front_url(self) -> str:
+        """Normalized front addresses in CTP registration order, separated by commas."""
+        return self._front_url
+
+    @property
     def _account_name(self):
         return self._account_id
 
@@ -78,7 +84,7 @@ class TqCtp2(TqAccount):
         return hashlib.sha256(json.dumps(["TqCtp2", self._broker_id, self._account_id, endpoints]).encode()).hexdigest()
 
     def request_refresh(self):
-        """Schedule or coalesce a full broker query. Inspect native_status.query_generation after wait_update."""
+        """Request positions and funds. Their individual generations advance independently."""
         if not self._running or not self.native_status["ready"]:
             raise Ctp2Error("native account is not ready")
         self._session.request_refresh()
@@ -98,11 +104,13 @@ class TqCtp2(TqAccount):
         self._quotes = {}
         self._notices = TradeNotifications(self._account_id)
         self._generation = 0
-        self.native_status = {"phase":"starting","ready":False,"generation":0}
+        self.native_status = {"phase":"starting","ready":False,"generation":0,
+                              "refresh_errors":0, "last_refresh_error":None}
         from .api_queries import bind_query_methods
         session = reader = bindings = None
         try:
             session = self._session = self._open()
+            self._market = MarketBridge(session)
             bindings = bind_query_methods(api)
             async def read_events():
                 try:
@@ -148,6 +156,7 @@ class TqCtp2(TqAccount):
                     if not future.done():
                         future.set_result({"error": "CTP session closed during query"})
                 self._query_waiters.clear()
+                self._market = None
                 self._session=None
                 self._running=False
                 self.native_status["ready"]=False
@@ -163,23 +172,45 @@ class TqCtp2(TqAccount):
             if kind=="phase":
                 self.native_status["phase"]=event["phase"]
                 return
+            if kind == "refresh_error":
+                # A failed refresh leaves the last good snapshot and the
+                # private order/trade stream intact.
+                self.native_status["refresh_errors"] += 1
+                self.native_status["last_refresh_error"] = {
+                    "query": event["query"], "message": event["error"]
+                }
+                return
             if kind=="command_notice":
                 self.native_status["last_command_error"] = event["reason"]
                 self._diffs.append({"notify":self._notices.command_notice(event)})
                 return
+            if kind == "mark":
+                self._valuation_status(event["marks"])
+                delta = mark_diff(event["marks"])
+                if delta["positions"] or delta["accounts"]:
+                    self._diffs.append({"trade": {self._account_key: delta}})
+                return
             if kind!="snapshot":raise Ctp2Error("unexpected native event")
             if event["generation"] <= self._generation:return
             data, wanted=snapshot(event)
+            for table in ("positions", "accounts"):
+                for obj in data[table].values():
+                    obj["user_id"] = self._account_id
             notices=self._notices.collect(event,data)
             for table, old in self._known.items():
                 for missing in old-data[table].keys():data[table][missing]=None
             self._known={k:{s for s,row in v.items() if row is not None} for k,v in data.items()}
-            new=sorted(wanted-self._quotes.keys())
-            if new:
-                # Never await the first tick inside the account pump.
-                self._quotes.update(zip(new,self._api.get_quote_list(new)))
+            self._ensure_quotes(wanted)
+            self._market.watch(event["live"].keys() & self._quotes.keys(), self._quotes, event["day"])
+            self._valuation_status(event["marks"])
             self._generation=event["generation"]
-            self.native_status.update(phase="ready",ready=True,trading_day=event["day"],generation=self._generation,query_generation=event["query_generation"])
+            if "query_stats" in event:
+                self.native_status["query_stats"] = event["query_stats"]
+            self.native_status.update(phase="ready", ready=True, trading_day=event["day"],
+                                      generation=self._generation, query_generation=event["query_generation"],
+                                      position_generation=event["position_generation"],
+                                      profit_algorithm=event["profit_algorithm"],
+                                      funding_generation=event["funding_generation"])
             self.native_status.update(position_discrepancies=event["position_discrepancies"],
                                       blocked_symbols=event["blocked_symbols"])
             data.update(trade_more_data=False)
@@ -212,11 +243,29 @@ class TqCtp2(TqAccount):
             if pack["aid"] == "cancel_order" or pack["order_id"] not in self._known.get("orders", set()):
                 self._notices.requested(pack)
         else:
+            if pack.get("aid") == "set_chart":
+                # Both K-line and tick charts use comma-separated ins_list.
+                # Forward the original chart and any resize/cancellation unchanged.
+                self._ensure_quotes(self._market.chart_symbols(pack))
             await self._md_tx.send(pack)
+
+    def _ensure_quotes(self, symbols):
+        new = sorted(symbols - self._quotes.keys())
+        if new:
+            # QuoteList merges this into the shared subscription. Never await
+            # the first tick in the same task that has to forward it.
+            self._quotes.update(zip(new, self._api.get_quote_list(new)))
+
+    def _valuation_status(self, marks):
+        self.native_status.update(valuation_ready=not marks["missing"],
+                                  missing_quotes=marks["missing"],
+                                  pending_trade_costs=marks["pending_trades"])
 
     async def _handle_recv_data(self, pack, chan):
         if pack.get("aid") == "rtn_data":
-            self._diffs.extend(pack.get("data",[]))
+            data = pack.get("data", [])
+            self._market.submit(data)
+            self._diffs.extend(data)
         else:
             await self._api_rx.send(pack)
 

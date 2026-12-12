@@ -43,7 +43,7 @@ def run():
         q = api.get_quote(SYMBOL)
         p = api.get_position(SYMBOL)
         notices = TqNotify(api)
-        if any((p.pos_long,p.pos_short,p.volume_long,p.volume_short)) or any(
+        if any((p.pos_long,p.pos_short,p.volume_long,p.volume_short,p.get("volume_long_other", 0))) or any(
                 o.status=="ALIVE" and o.exchange_id+"."+o.instrument_id==SYMBOL for o in api.get_order().values()):
             raise RuntimeError("existing position or working order on test contract")
         check_quote(q, True)

@@ -10,5 +10,6 @@ def test_account_and_shfe_rows():
     assert data["accounts"]["CNY"]["available"]==80
     p=data["positions"]["SHFE.rb2701"]
     assert (p["pos_long_today"],p["pos_long_his"],p["volume_long"])==(3,4,7)
+    assert (p["margin"],p["position_profit"],p["open_cost_long"],p["position_cost_long"]) == (40,4,100,120)
     assert wanted=={"SHFE.rb2701"}
 

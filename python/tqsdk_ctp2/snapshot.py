@@ -16,14 +16,49 @@ def timestamp(date, tm):
     except (TypeError, ValueError):
         return 0
 
+def mark_diff(marks):
+    # serde_json writes non-finite floats as null. For numeric fields TqSdk
+    # needs NaN: None is a key deletion and would break a live reference.
+    return {
+        table: {
+            key: {k: NAN if v is None else v for k, v in fields.items()}
+            for key, fields in marks[table].items()
+        }
+        for table in ("positions", "accounts")
+    }
+
+
+def empty_position(symbol):
+    exchange, instrument = symbol.split(".", 1)
+    p = {"exchange_id": exchange, "instrument_id": instrument}
+    for side in ("long", "short"):
+        for part in ("today", "his"):
+            p[f"pos_{side}_{part}"] = 0
+            p[f"volume_{side}_{part}"] = 0
+            p[f"volume_{side}_frozen_{part}"] = 0
+        for suffix in ("", "_yd", "_frozen"):
+            p[f"volume_{side}{suffix}"] = 0
+        for field in ("open_price", "position_price"):
+            p[f"{field}_{side}"] = 0.0
+        for field in ("open_cost", "position_cost", "margin", "position_profit",
+                      "float_profit", "market_value"):
+            p[f"{field}_{side}"] = 0.0
+    for field in ("margin", "position_profit", "float_profit", "market_value"):
+        p[field] = 0.0
+    return p
+
+
 def snapshot(data):
     pos, accounts, orders, trades, sys_ids, wanted = {}, {}, {}, {}, {}, set()
+    marks = data.get("marks")
     for r in data["funds"]:
         currency = r["currency"] or "CNY"
         a = {k: amount(r, k) for k in r if k != "currency"}
-        a.update(currency=currency, static_balance=a["pre_balance"]+a["deposit"]-a["withdraw"],
-                 balance=a["ctp_balance"]+a["market_value"], available=a["ctp_available"])
-        a["risk_ratio"] = a["margin"]/a["balance"] if a["balance"] else NAN
+        a["currency"] = currency
+        a.setdefault("static_balance", a["pre_balance"] + a["deposit"] - a["withdraw"])
+        a.update(balance=a["ctp_balance"], available=a["ctp_available"])
+        a["ctp_balance"] += a["market_value"]
+        a["risk_ratio"] = a["margin"] / a["balance"] if a["balance"] > 0 else NAN
         if currency in accounts:
             raise ValueError("multiple CTP funding rows for one currency require reconciliation")
         accounts[currency] = a
@@ -31,42 +66,48 @@ def snapshot(data):
         exchange, instrument = r["exchange"], r["instrument"]
         if not exchange or not instrument:
             raise ValueError("CTP position has no canonical symbol")
-        symbol = exchange+"."+instrument
-        if symbol not in pos:
-            p = pos[symbol] = {"exchange_id":exchange, "instrument_id":instrument}
-            for side in ("long","short"):
-                for f in ("pos_{}_today","pos_{}_his","volume_{}", "volume_{}_today",
-                          "volume_{}_his","volume_{}_frozen","open_cost_{}","position_cost_{}",
-                          "margin_{}","position_profit_{}"):
-                    p[f.format(side)] = 0
-        p=pos[symbol]
-        side={"2":"long","3":"short"}.get(r["direction"])
+        symbol = exchange + "." + instrument
+        qty, today = r["quantity"], r["today"]
+        if not 0 <= today <= qty:
+            raise ValueError("invalid CTP position quantity")
+        if qty:
+            wanted.add(symbol)
+        if marks:
+            continue
+        # Standalone query translation has no native book or live prices.
+        side = {"2": "long", "3": "short"}.get(r["direction"])
         if side is None:
             raise ValueError("unsupported CTP net-position direction")
-        n, td = r["quantity"], r["today"]
-        if not 0 <= td <= n:
-            raise ValueError("invalid CTP position quantity")
-        if exchange in ("SHFE","INE") and r["date"] in ("1","2"):
-            td = n if r["date"]=="1" else 0
-        for k,v in [(f"pos_{side}_today",td),(f"pos_{side}_his",n-td),(f"volume_{side}",n),
-                    (f"volume_{side}_today",td),(f"volume_{side}_his",n-td),
-                    (f"volume_{side}_frozen",r["short_frozen" if side=="long" else "long_frozen"])]:
-            p[k]+=v
-        for key in ("margin","open_cost","position_cost","position_profit"):
-            p[f"{key}_{side}"]+=amount(r,key)
-        p["position_profit"]=p["position_profit_long"]+p["position_profit_short"]
-        p["margin"]=p["margin_long"]+p["margin_short"]
-        if n: wanted.add(symbol)
-    # Ordinary query rows own volume_*; only the trade-driven book owns pos_* after bootstrap.
-    for symbol, (lt, lh, st, sh) in data.get("live", {}).items():
-        exchange, instrument = symbol.split(".", 1)
-        p = pos.setdefault(symbol, {"exchange_id": exchange, "instrument_id": instrument,
-                                    "volume_long":0, "volume_short":0, "volume_long_today":0,
-                                    "volume_short_today":0, "volume_long_his":0, "volume_short_his":0,
-                                    "volume_long_frozen":0, "volume_short_frozen":0})
-        p.update(pos_long_today=lt, pos_long_his=lh, pos_short_today=st, pos_short_his=sh)
-        if lt + lh + st + sh:
+        if symbol not in pos:
+            pos[symbol] = empty_position(symbol)
+        p = pos[symbol]
+        split = exchange in ("SHFE", "INE")
+        if split:
+            today = qty if r["date"] == "1" else 0
+        p[f"volume_{side}"] += qty
+        for part, lots in (("today", today), ("his", qty - today)):
+            p[f"volume_{side}_{part}"] += lots
+            p[f"pos_{side}_{part}"] += lots
+        if qty:
+            for field in ("margin", "position_profit"):
+                value = amount(r, field)
+                p[f"{field}_{side}"] += value
+                p[field] += value
+            if not split or r["date"] == "1":
+                for field in ("open_cost", "position_cost"):
+                    p[f"{field}_{side}"] += amount(r, field)
+    for symbol, lots in data.get("live", {}).items():
+        if any(lots):
             wanted.add(symbol)
+    if marks:
+        # Live lots, query financials and the four investment groups are
+        # projected by the native writer. Do not overwrite them with raw rows.
+        delta = mark_diff(marks)
+        pos = delta["positions"]
+        for symbol, values in pos.items():
+            values["exchange_id"], values["instrument_id"] = symbol.split(".", 1)
+        for currency, values in delta["accounts"].items():
+            accounts[currency].update(values)
     for r in data["orders"]:
         sysid=r["sys_id"]
         key=r.get("id") or f'{r["front"]}|{r["session"]}|{r["reference"]}'

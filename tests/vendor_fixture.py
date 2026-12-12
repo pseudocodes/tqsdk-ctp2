@@ -113,11 +113,31 @@ BODIES = {
         a.SequenceNo=1; strcpy(a.Content,"  \xd6");
         spi->OnRspQrySettlementInfo(&a,nullptr,nRequestID,false);
         spi->OnRspQrySettlementInfo(nullptr,nullptr,nRequestID,true);return 0;""",
+    "ReqQryBrokerTradingParams": """
+        auto q=pQryBrokerTradingParams;
+        if (strcmp(q->BrokerID,"9999") || strcmp(q->InvestorID,"offline") || strcmp(q->CurrencyID,"CNY")) return -96;
+        CThostFtdcBrokerTradingParamsField p{};
+        strcpy(p.CurrencyID,"CNY");p.Algorithm='1';p.AvailIncludeCloseProfit='0';
+        spi->OnRspQryBrokerTradingParams(&p,nullptr,nRequestID,true);return 0;""",
     "ReqQryInvestorPosition": """
-        if (pQryInvestorPosition->InstrumentID[0] || !pQryInvestorPosition->InvestorID[0]) abort();
+        // The same unfiltered account request is used at startup and after
+        // a fill, including fills on just one instrument.
+        if (strcmp(pQryInvestorPosition->BrokerID,"9999") ||
+            strcmp(pQryInvestorPosition->InvestorID,"offline") ||
+            pQryInvestorPosition->InstrumentID[0] || pQryInvestorPosition->ExchangeID[0] ||
+            pQryInvestorPosition->InvestUnitID[0]) abort();
         CThostFtdcInvestorPositionField p{}; strcpy(p.ExchangeID,"DCE"); strcpy(p.InstrumentID,"m2705");
+        if (roundtrip==1) {
+            spi->OnRspQryInvestorPosition(nullptr,nullptr,nRequestID,true);return 0;
+        }
         p.PosiDirection='2'; p.HedgeFlag='1'; p.PositionDate='1'; p.Position=3; p.TodayPosition=1; p.OpenVolume=1;
-        if (filled) {p.Position+=3;p.TodayPosition+=3;p.OpenVolume+=3;}
+        p.YdPosition=2;p.OpenCost=2800;p.PositionCost=2900;p.PreSettlementPrice=95;
+        p.UseMargin=18;p.PositionProfit=100;p.ShortFrozen=1;
+        if (filled) {p.Position+=3;p.TodayPosition+=3;p.OpenVolume+=3;p.OpenCost+=3000;p.PositionCost+=3000;p.UseMargin+=18;}
+        if (roundtrip==2) {
+            p.Position=1;p.OpenVolume=2;p.CloseVolume=3;p.OpenCost=p.PositionCost=1010;
+            p.UseMargin=6;p.ShortFrozen=0;p.PositionProfit=0;p.CloseProfit=130;
+        }
         spi->OnRspQryInvestorPosition(&p,nullptr,nRequestID,false);
         if (placed && !filled) {
             // The old position row is already delivered. Fill three, send a duplicate,
@@ -125,12 +145,19 @@ BODIES = {
             CThostFtdcTradeField t{}; strcpy(t.TradingDay,"20261211"); strcpy(t.ExchangeID,"DCE");
             strcpy(t.InstrumentID,"m2705"); strcpy(t.TradeID,"partial"); strcpy(t.OrderSysID,"SYSNEW");
             t.OffsetFlag='0';t.Direction='0';t.HedgeFlag='1';t.Volume=3;t.Price=100;
+            partial=t;
             spi->OnRtnTrade(&t); spi->OnRtnTrade(&t); spi->OnRtnOrder(&mine);
             filled=true; mine.VolumeTraded=3; mine.VolumeTotal=7;mine.OrderStatus='1';
         }
         spi->OnRspQryInvestorPosition(nullptr,nullptr,nRequestID,true); return 0;""",
     "ReqQryTradingAccount": """
         CThostFtdcTradingAccountField a{}; strcpy(a.CurrencyID,"CNY"); a.Balance=101; a.Available=81;
+        a.PositionProfit=100;a.PreBalance=1;a.CurrMargin=18;a.FrozenMargin=2;
+        if (filled) {a.CurrMargin+=18;a.Available-=18;}
+        if (roundtrip) {
+            a.PositionProfit=0;a.CloseProfit=130;a.Balance=131;
+            a.CurrMargin=roundtrip==2 ? 6 : 0;a.Available=129-a.CurrMargin;
+        }
         spi->OnRspQryTradingAccount(&a,nullptr,nRequestID,true); return 0;""",
     "ReqQryOrder": """
         CThostFtdcOrderField o{}; strcpy(o.ExchangeID,"DCE"); strcpy(o.InstrumentID,"m2705");
@@ -141,6 +168,21 @@ BODIES = {
         spi->OnRspQryOrder(nullptr,nullptr,nRequestID,true);return 0;""",
     "ReqOrderInsert": """
         auto q=pInputOrder;
+        if (!strcmp(q->InstrumentID,"m2705") && q->LimitPrice==101 && roundtrip<2) {
+            if (q->VolumeTotalOriginal!=(roundtrip?1:3) || q->CombOffsetFlag[0]!=(roundtrip?'0':'1')
+                || q->Direction!=(roundtrip?'0':'1')) return -99;
+            CThostFtdcOrderField o{};o.FrontID=1;o.SessionID=2;strcpy(o.OrderRef,q->OrderRef);
+            strcpy(o.ExchangeID,"DCE");strcpy(o.InstrumentID,"m2705");strcpy(o.OrderSysID,q->OrderRef);
+            o.VolumeTotalOriginal=o.VolumeTraded=q->VolumeTotalOriginal;o.OrderStatus='0';
+            o.CombOffsetFlag[0]=q->CombOffsetFlag[0];o.Direction=q->Direction;
+            o.OrderPriceType='2';o.LimitPrice=q->LimitPrice;
+            auto& t=executions[roundtrip++];
+            strcpy(t.ExchangeID,"DCE");strcpy(t.InstrumentID,"m2705");
+            strcpy(t.TradeID,q->OrderRef);strcpy(t.OrderSysID,q->OrderRef);
+            t.OffsetFlag=o.CombOffsetFlag[0];t.Direction=o.Direction;t.HedgeFlag='1';
+            t.Volume=o.VolumeTraded;t.Price=q->LimitPrice;
+            spi->OnRtnOrder(&o);spi->OnRtnTrade(&t);return 0;
+        }
         if (strcmp(q->InstrumentID,"m2705")) {
             bool ok=false;
             if (!strcmp(q->InstrumentID,"SP au2610&au2704"))
@@ -181,7 +223,10 @@ BODIES = {
     "ReqQryTrade": """
         CThostFtdcTradeField t{};strcpy(t.ExchangeID,"DCE");strcpy(t.InstrumentID,"m2705");
         strcpy(t.OrderSysID,"OS");strcpy(t.TradeID,"T1");t.Direction='0';t.OffsetFlag='0';t.HedgeFlag='1';t.Volume=1;t.Price=100;
-        spi->OnRspQryTrade(&t,nullptr,nRequestID,true);return 0;"""
+        spi->OnRspQryTrade(&t,nullptr,nRequestID,false);
+        if(filled) spi->OnRspQryTrade(&partial,nullptr,nRequestID,false);
+        for (int i=0;i<roundtrip;i++) spi->OnRspQryTrade(&executions[i],nullptr,nRequestID,false);
+        spi->OnRspQryTrade(nullptr,nullptr,nRequestID,true);return 0;"""
 }
 
 def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1",)):
@@ -215,19 +260,28 @@ def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1
             # Fail the offline query test if it ever reaches either trading entry point.
             body = "abort();"
         if name.startswith("ReqQry") and name in BODIES:
-            # Observe entry to the actual vendor ABI, including flow-control retries.
-            body = "if (!settlement_confirmed || !query_spacing_ok()) return -98;\n" + body
+            # Refuse concurrent/too-early vendor calls locally, just like the
+            # SDK. A second accepted history scan is a test failure.
+            if name in ("ReqQryOrder", "ReqQryTrade"):
+                guard = "queried_orders" if name == "ReqQryOrder" else "queried_trades"
+                body = f"if ({guard}) abort(); {guard}=true;\n" + body
+            body = "if (!settlement_confirmed) return -98; if (int rc=admit_query()) return rc;\n" + body
         methods.append(decl+" override {"+body+"}")
     source = out/"trader.cpp"
     source.write_text('#include "ThostFtdcTraderApi.h"\n#include <cstdlib>\n#include <cstring>\n#include <limits>\n#include <chrono>\n'
                       +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; int registered_fronts=0; bool logged_in=false,settlement_confirmed=false,order_fee_retried=false,commission_retried=false,rate_retried=false,placed=false,filled=false,cancel_attempted=false,statement_error_sent=false,statement_done=false; CThostFtdcOrderField mine{};\n'
-                      +"""std::chrono::steady_clock::time_point previous_query{};
-                          bool query_spacing_ok() {
-                              auto now=std::chrono::steady_clock::now();
-                              bool ok=previous_query==std::chrono::steady_clock::time_point{} ||
-                                  now-previous_query>=std::chrono::milliseconds(1100);
+                      +"""int roundtrip=0; CThostFtdcTradeField executions[2]{},partial{};
+                          bool queried_orders=false, queried_trades=false;
+                          std::chrono::steady_clock::time_point previous_query{}, previous_attempt{};
+                          int admit_query() {
+                              using namespace std::chrono;
+                              auto now=steady_clock::now();
+                              if (now-previous_attempt < milliseconds(9)) return -98;
+                              previous_attempt=now;
+                              // Keep time to observe a quote between the fill and its next result.
+                              if (now-previous_query < milliseconds(placed || roundtrip ? 750 : 60)) return -3;
                               previous_query=now;
-                              return ok;
+                              return 0;
                           }
                       """
                       +'\n'.join(methods)+'\n};\n'

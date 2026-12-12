@@ -63,20 +63,50 @@ def test_front_configuration_is_stable_and_backward_compatible():
     old = TqCtp2(*args, first, "app", "code")
     expected_key = hashlib.sha256(json.dumps(["TqCtp2", "9999", "offline", first]).encode()).hexdigest()
     assert old._account_key == expected_key
-    assert TqCtp2(*args, front_addr=[first], app_id="app", auth_code="code")._account_key == expected_key
+    assert old.front_url == first
+    assert TqCtp2(*args, front_url=[first], app_id="app", auth_code="code")._account_key == expected_key
     source = [first, second, first]
     multi = TqCtp2(*args, source, "app", "code")
     source.clear()
     assert multi._config[0] == (first, second)
+    assert multi.front_url == f"{first},{second}"
+    assert TqCtp2(*args, f"{first},{second}", "app", "code")._account_key == multi._account_key
     assert multi._account_key != old._account_key
-    assert multi._account_key == TqCtp2(*args, front_addr=(second, first), app_id="app", auth_code="code")._account_key
-    with pytest.raises(TypeError, match="only one"):
-        TqCtp2(*args, first, "app", "code", front_addr=second)
+    assert multi._account_key == TqCtp2(*args, front_url=(second, first), app_id="app", auth_code="code")._account_key
+
+
+def test_front_url_is_required_and_matches_tqctp():
+    import inspect
+    from tqsdk import TqCtp
+    from tqsdk_ctp2 import TqCtp2
+    params = inspect.signature(TqCtp2).parameters
+    assert tuple(params)[:6] == tuple(inspect.signature(TqCtp).parameters)[:6]
+    assert params["front_url"].default is inspect.Parameter.empty
+    assert [name for name in params if name.startswith("front_")] == ["front_broker", "front_url"]
+
+
+def test_string_fronts():
+    from tqsdk_ctp2 import TqCtp2
+    args = dict(account_id="offline", password="example", front_broker="9999",
+                app_id="app", auth_code="code")
+    first, second = "tcp://one:1", "tcp://[::1]:2"
+    single = TqCtp2(**args, front_url=first)
+    assert single.front_url == first
+    assert single._config[0] == (first,)
+    for value in (f" {first}, {second} , {first} ", [first, second], (first, second)):
+        account = TqCtp2(**args, front_url=value)
+        assert account._config[0] == (first, second)
+        assert account.front_url == f"{first},{second}"
+        assert account._account_key == TqCtp2(**args, front_url=[second, first])._account_key
+    with pytest.raises(ValueError, match="index 1"):
+        TqCtp2(**args, front_url=f"{first}, ,{second}")
 
 
 @pytest.mark.parametrize("bad", [None, [], "", ["tcp://one:1", ""], ["tcp://one:1", 42],
                                   "http://one:1", "tcp://one", "tcp://:8", "tcp://one:99999",
-                                  "tcp://one:1,tcp://two:2", "tcp://one:12\0ignored"])
+                                  "tcp://one:1,", ",tcp://two:2", "tcp://one:1,,tcp://two:2",
+                                  "tcp://1,tcp://2", "tcp://one:1,tcp://two:0",
+                                  "tcp://one:1,http://two:2", "tcp://one:12\0ignored"])
 def test_invalid_fronts_fail_before_connecting(bad):
     from tqsdk_ctp2 import TqCtp2
     from tqsdk_ctp2._native import NativeSession

@@ -17,8 +17,8 @@ fn native_key(v: &Value) -> String {
         s(v, "reference")
     )
 }
-type LotKey = (String, String, String, String, bool); // exchange, instrument, hedge, unit, long
-fn key(v: &Value, long: bool) -> LotKey {
+pub(crate) type LotKey = (String, String, String, String, bool); // exchange, instrument, hedge, unit, long
+pub(crate) fn key(v: &Value, long: bool) -> LotKey {
     (
         s(v, "exchange").into(),
         s(v, "instrument").into(),
@@ -27,6 +27,16 @@ fn key(v: &Value, long: bool) -> LotKey {
         long,
     )
 }
+pub(crate) fn query_lots(p: &Value) -> (i64, i64) {
+    let total = n(p, "quantity");
+    let today = match (s(p, "exchange"), s(p, "date")) {
+        ("SHFE" | "INE", "2") => 0,
+        ("SHFE" | "INE", "1") => total,
+        _ => n(p, "today"),
+    };
+    (today, total - today)
+}
+
 pub fn trade_key(day: &str, v: &Value) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}",
@@ -52,10 +62,15 @@ pub struct Book {
     pub max_ref: i64,
     pub initialized: bool,
     seq: u64,
-    query_seq: u64,
+    // Highest joint refresh demand covered by each independent response.
+    covered: [u64; 2],
+    position_seq: u64,
+    funding_seq: u64,
+    retrying_position: bool,
     command_errors: Vec<Value>,
     seen_errors: HashSet<(String, bool, i32)>,
     rows: Rows,
+    pub(crate) valuation: crate::valuation::Valuation,
     live: BTreeMap<LotKey, (i64, i64)>,
     pub orders: BTreeMap<String, Value>,
     trades: BTreeMap<String, Value>,
@@ -226,21 +241,43 @@ impl Book {
             _ => return Err("unsupported trade direction".into()),
         };
         if apply && !s(&t, "instrument").contains('&') {
-            let lot = self
-                .live
-                .entry(key(&t, if open { buy } else { !buy }))
-                .or_default();
+            let k = key(&t, if open { buy } else { !buy });
             if open {
-                lot.0 += qty;
+                self.live.entry(k.clone()).or_default().0 += qty;
+            } else if k.0 == "CZCE" && matches!(s(&t, "offset"), "1" | "4") {
+                // CZCE allocates a close to speculation first, then the
+                // other group. Within each group close history first.
+                let mut keys: Vec<_> = self
+                    .live
+                    .keys()
+                    .filter(|id| id.0 == k.0 && id.1 == k.1 && id.3 == k.3 && id.4 == k.4)
+                    .cloned()
+                    .collect();
+                keys.sort_by_key(|id| id.2 != "1");
+                let mut left = qty;
+                for id in keys {
+                    let lot = self.live.get_mut(&id).unwrap();
+                    let take = left.min(lot.0 + lot.1);
+                    let hist = take.min(lot.1);
+                    lot.1 -= hist;
+                    lot.0 -= take - hist;
+                    left -= take;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                if left != 0 {
+                    return Err("negative live position; account reconciliation required".into());
+                }
             } else {
-                let split = matches!(s(&t, "exchange"), "SHFE" | "INE");
+                let lot = self.live.entry(k.clone()).or_default();
                 match s(&t, "offset") {
-                    "3" if split => lot.0 -= qty,
-                    "1" | "4" if split => lot.1 -= qty,
-                    "1" | "3" | "4" => {
-                        let his = qty.min(lot.1);
-                        lot.1 -= his;
-                        lot.0 -= qty - his;
+                    "3" => lot.0 -= qty,
+                    "1" | "4" if matches!(k.0.as_str(), "SHFE" | "INE") => lot.1 -= qty,
+                    "1" | "4" => {
+                        let hist = qty.min(lot.1);
+                        lot.1 -= hist;
+                        lot.0 -= qty - hist;
                     }
                     _ => {
                         return Err(
@@ -252,6 +289,7 @@ impl Book {
                     return Err("negative live position; account reconciliation required".into());
                 }
             }
+            self.valuation.trade(&k);
         }
         let sys = sys(&t);
         if !sys.1.is_empty() {
@@ -279,48 +317,115 @@ impl Book {
         self.trades.insert(k, t);
         Ok(true)
     }
-    pub fn refresh(&mut self, mut rows: Rows) -> Result<(), String> {
+    fn observe(&mut self, positions: &[Value]) -> Result<(), String> {
+        self.observed.clear();
+        for p in positions {
+            if s(p, "exchange").is_empty() || s(p, "instrument").is_empty() {
+                return Err("CTP position has no canonical symbol".into());
+            }
+            let long = match s(p, "direction") {
+                "2" => true,
+                "3" => false,
+                _ => return Err("unsupported CTP position direction".into()),
+            };
+            let lot = self.observed.entry(key(p, long)).or_default();
+            let total = n(p, "quantity");
+            let (today, _) = query_lots(p);
+            if !(0..=total).contains(&today) {
+                return Err("invalid position row".into());
+            }
+            lot.0 += today;
+            lot.1 += total - today;
+        }
+        Ok(())
+    }
+    fn sync_combinations(&mut self) {
+        // Spread parents are reported by the query. Only legs have a
+        // trade-driven quantity, so a parent must not block leg reconciliation.
+        for (key, lots) in &mut self.live {
+            if key.1.contains('&') {
+                *lots = self.observed.get(key).copied().unwrap_or_default();
+            }
+        }
+        for (key, lots) in &self.observed {
+            if key.1.contains('&') {
+                self.live.insert(key.clone(), *lots);
+            }
+        }
+    }
+    fn aligned(&self) -> bool {
+        self.live
+            .iter()
+            .all(|(k, q)| self.observed.get(k).copied().unwrap_or_default() == *q)
+            && self
+                .observed
+                .iter()
+                .all(|(k, q)| self.live.get(k).copied().unwrap_or_default() == *q)
+    }
+    pub fn initialize(&mut self, mut rows: Rows) -> Result<(), String> {
+        if self.initialized {
+            return Err("duplicate account initialization".into());
+        }
         if rows.funds.is_empty() {
             return Err("CTP funds query returned no account".into());
         }
-        let first = !self.initialized;
-        self.observed.clear();
-        {
-            for p in &rows.positions {
-                let long = match s(p, "direction") {
-                    "2" => true,
-                    "3" => false,
-                    _ => return Err("unsupported CTP position direction".into()),
-                };
-                let lot = self.observed.entry(key(p, long)).or_default();
-                let total = n(p, "quantity");
-                let today = if matches!(s(p, "exchange"), "SHFE" | "INE") && s(p, "date") == "2" {
-                    0
-                } else if matches!(s(p, "exchange"), "SHFE" | "INE") && s(p, "date") == "1" {
-                    total
-                } else {
-                    n(p, "today")
-                };
-                if !(0..=total).contains(&today) {
-                    return Err("invalid position row".into());
-                }
-                lot.0 += today;
-                lot.1 += total - today;
-            }
+        self.observe(&rows.positions)?;
+        self.live = self.observed.clone();
+        for order in rows.orders.drain(..) {
+            self.order(order, true)?;
         }
-        if first {
-            self.live = self.observed.clone();
+        // QUICK history is already reflected in the opening cut.
+        for trade in rows.trades.drain(..) {
+            self.trade(trade, false)?;
         }
-        for o in rows.orders.drain(..) {
-            self.order(o, true)?;
-        }
-        for t in rows.trades.drain(..) {
-            self.trade(t, !first)?;
-        }
-        self.query_seq += 1;
+        self.valuation.positions(&rows.positions, &self.live, false);
+        self.valuation.funds(&rows.funds);
         self.rows = rows;
+        self.position_seq = 1;
+        self.funding_seq = 1;
+        self.covered = [1, 1];
         self.initialized = true;
         Ok(())
+    }
+    pub fn trade_count(&self) -> usize {
+        self.trades.len()
+    }
+
+    /// Apply a complete position response only to the broker financials.
+    /// Comparing against fills is diagnostic; it cannot veto a funds reply.
+    pub fn position_end(
+        &mut self,
+        positions: Vec<Value>,
+        pair: u64,
+        trades_at_send: usize,
+    ) -> Result<bool, String> {
+        self.observe(&positions)?;
+        self.sync_combinations();
+        let quiet = trades_at_send == self.trades.len();
+        let aligned = self.aligned();
+        let behind =
+            !aligned || !crate::state::turnover_consistent(&positions, self.trades.values(), true);
+        self.valuation.positions(&positions, &self.live, behind);
+        self.position_seq += 1;
+        self.covered[0] = self.covered[0].max(pair);
+        // A queued funds request can cover a later fill before the
+        // corresponding position request runs. Finish the valuation even
+        // if there will be no further funds response or price change.
+        if self.covered[1] >= self.covered[0] {
+            self.valuation.revalue_account();
+        }
+        self.rows.positions = positions;
+        let confirm = self.audit(quiet);
+        // Same quantity can hide a close and reopen. Limit confirmation to
+        // one additional position read and never gate the other query.
+        self.retrying_position = quiet && aligned && behind && !self.retrying_position;
+        Ok(confirm || self.retrying_position)
+    }
+    pub fn funds_end(&mut self, funds: Vec<Value>, pair: u64) {
+        self.valuation.funds(&funds);
+        self.rows.funds = funds;
+        self.funding_seq += 1;
+        self.covered[1] = self.covered[1].max(pair);
     }
     /// Compare both date buckets per direction, hedge and unit, after consuming the batch.
     /// An in-flight fill can explain a mismatch in a dirty round. Only consecutive
@@ -348,6 +453,7 @@ impl Book {
     }
     pub fn publish(&mut self) -> Value {
         self.seq += 1;
+        self.valuation.sync_live(&self.orders, &self.live);
         let mut live: BTreeMap<String, [i64; 4]> = BTreeMap::new();
         for ((ex, ins, _, _, long), (td, his)) in &self.live {
             let a = live.entry(format!("{ex}.{ins}")).or_default();
@@ -355,8 +461,17 @@ impl Book {
             a[i] += td;
             a[i + 1] += his;
         }
-        json!({"kind":"snapshot","command_errors":std::mem::take(&mut self.command_errors),"session_id":self.session,"day":self.day,"generation":self.seq,"query_generation":self.query_seq,"position_discrepancies":self.different,"blocked_symbols":self.blocked,"funds":self.rows.funds,"positions":self.rows.positions,
-        "live":live,"orders":self.orders.values().collect::<Vec<_>>(),"trades":self.trades.values().collect::<Vec<_>>()})
+        json!({
+            "kind":"snapshot", "marks":self.valuation.publish(true),
+            "profit_algorithm":self.valuation.algorithm,
+            "command_errors":std::mem::take(&mut self.command_errors),
+            "session_id":self.session, "day":self.day, "generation":self.seq,
+            "query_generation":self.covered[0].min(self.covered[1]), "position_generation":self.position_seq, "funding_generation":self.funding_seq,
+            "position_discrepancies":self.different, "blocked_symbols":self.blocked,
+            "funds":self.rows.funds, "positions":self.rows.positions, "live":live,
+            "orders":self.orders.values().collect::<Vec<_>>(),
+            "trades":self.trades.values().collect::<Vec<_>>()
+        })
     }
 }
 

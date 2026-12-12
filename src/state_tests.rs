@@ -42,7 +42,9 @@ impl Driver for Fake {
                     id,
                     false,
                     0,
-                    Some(json!({"n":self.tries.get(),"direction":"2"})),
+                    Some(
+                        json!({"n":self.tries.get(),"direction":"2","exchange":"DCE","instrument":"m2705"}),
+                    ),
                 ));
                 None
             }
@@ -92,7 +94,10 @@ fn snapshot_only_after_all_queries_and_stable_round() {
             phases.push(e["phase"].as_str().unwrap().to_owned());
             continue;
         }
-        assert_eq!(e["positions"], json!([{"n":3,"direction":"2"}]));
+        assert_eq!(
+            e["positions"],
+            json!([{"n":3,"direction":"2","exchange":"DCE","instrument":"m2705"}])
+        );
         assert_eq!(e["orders"], json!([]));
         assert_eq!(e["generation"], 1);
         break;
@@ -106,6 +111,7 @@ fn snapshot_only_after_all_queries_and_stable_round() {
             "settlement_confirm",
             "positions",
             "funds",
+            "trading_params",
             "orders",
             "trades",
             "positions",

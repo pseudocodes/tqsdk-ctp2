@@ -2,9 +2,11 @@ mod book;
 mod gateway;
 mod margin;
 mod orders;
+mod pacing;
 mod queries;
 mod query_rows;
 mod state;
+mod valuation;
 
 use crossbeam_channel::{Receiver, Sender};
 use ctp2rs::v1alpha1::TThostFtdcProductInfoType;
@@ -49,14 +51,17 @@ impl FrontAddresses {
             ));
         }
         let mut fronts = Vec::new();
-        for (i, address) in input.into_iter().enumerate() {
-            if !valid_front(&address) {
+        // Parse once for both the public constructor and direct native
+        // sessions. An empty segment is an invalid front, not a separator.
+        let addresses = input.iter().flat_map(|s| s.split(',')).map(str::trim);
+        for (i, address) in addresses.enumerate() {
+            if !valid_front(address) {
                 return Err(PyValueError::new_err(format!(
                     "invalid CTP front at index {i}: expected tcp://host:port"
                 )));
             }
-            if !fronts.contains(&address) {
-                fronts.push(address);
+            if !fronts.iter().any(|front| front == address) {
+                fronts.push(address.to_owned());
             }
         }
         Ok(fronts)
@@ -194,6 +199,16 @@ impl NativeSession {
         self.commands.try_send(v).map_err(|_| {
             PyRuntimeError::new_err("native command queue unavailable; command not sent")
         })
+    }
+    fn feed_market(&self, quotes: &str) -> PyResult<()> {
+        let delta: Value = serde_json::from_str(quotes)
+            .map_err(|_| PyValueError::new_err("invalid market frame"))?;
+        if !delta.is_object() {
+            return Err(PyValueError::new_err("expected a quote map"));
+        }
+        self.commands
+            .try_send(json!({"aid":"market","quotes":delta}))
+            .map_err(|_| PyRuntimeError::new_err("native market queue unavailable"))
     }
     fn query_margin_rates(&self, token: u64, exchange: &str, instrument: &str) -> PyResult<()> {
         if !crate::margin::valid_contract(exchange, instrument) {

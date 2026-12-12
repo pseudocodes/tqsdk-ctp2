@@ -1,5 +1,7 @@
 """Actual TqApi constructor, PyO3 extension, Rust worker and compiled CTP ABI fixture."""
 from collections import Counter
+import json
+from pathlib import Path
 import pytest
 import sys
 import time
@@ -9,7 +11,15 @@ from unittest.mock import patch
 from tqsdk import TqApi, TqAuth, TqChan, TqMultiAccount, TqNotify
 from tqsdk_ctp2 import Ctp2Error, TqCtp2, ctp_symbol
 from tqsdk.data_extension import DataExtension
+from tqsdk.objs import Account, Position
 from vendor_fixture import build
+
+
+class Feed(list):
+    def tick(self, price, stamp):
+        self.channel.send_nowait({"aid": "rtn_data", "data": [{"quotes": {
+            "DCE.m2705": {"datetime": "2026-12-11 " + stamp, "last_price": price}
+        }}]})
 
 
 @pytest.fixture
@@ -21,7 +31,8 @@ def offline_account_api(tmp_path, monkeypatch, request):
     if query_only:
         fronts = ["tcp://offline:1", "tcp://backup:2", "tcp://backup:3"]
         lib = build(tmp_path, forbid_trade_requests=True, expected_fronts=fronts)
-        account = TqCtp2("offline", "example", "9999", front_addr=fronts,
+        front_url = ", ".join(fronts + [fronts[0]]) if query_only == "csv" else fronts
+        account = TqCtp2("offline", "example", "9999", front_url=front_url,
                          app_id="app", auth_code="code", library_path=str(lib),
                          user_product_info="0123456789extra")
     else:
@@ -30,7 +41,8 @@ def offline_account_api(tmp_path, monkeypatch, request):
                          library_path=str(lib), user_product_info="0123456789extra")
     assert account.native_status["phase"]=="configured"
     assert account._account_auth=={"feature":None,"account_id":None,"auto_add":False}
-    requests=[]
+    requests=Feed()
+    requests.charts = []
 
     instruments = {"DCE.m2705":"FUTURE", "DCE.a2705":"FUTURE", "CFFEX.IF2703":"FUTURE",
                    "DCE.SP m2701&m2705":"COMBINE", "SHFE.SP au2610&au2704":"FUTURE_COMBINE"}
@@ -44,6 +56,7 @@ def offline_account_api(tmp_path, monkeypatch, request):
         api._account=TqMultiAccount([api._account])
         assert api._check_account_auth(account)
         md_tx,md_rx,tx,rx=[TqChan(api) for _ in range(4)]
+        requests.channel = md_rx
         api._account._setup_connection(api,tx,rx,md_tx,md_rx)
         api.create_task(DataExtension(api)._run(api._send_chan,api._recv_chan,tx,rx))
         async def market():
@@ -51,7 +64,18 @@ def offline_account_api(tmp_path, monkeypatch, request):
             async for msg in md_tx:
                 if msg["aid"]=="subscribe_quote":
                     requests.append(set(msg["ins_list"].split(",")))
-                    await md_rx.send({"aid":"rtn_data","data":[{"quotes":{"DCE.m2705":{"datetime":"2026-12-11 10:00:00.000000","last_price":100}}}]})
+                    await md_rx.send({"aid":"rtn_data","data":[{"quotes":{
+                        sym: {"datetime":"2026-12-11 10:00:00.000000","last_price":100}
+                        for sym in requests[-1]}}]})
+                if msg["aid"] == "set_chart" and msg["ins_list"]:
+                    requests.charts.append(dict(msg))
+                    symbol, duration = msg["ins_list"], str(msg["duration"])
+                    bar = {"datetime": 1796954400000000000, "open": 1, "high": 2, "low": 1, "close": 2,
+                           "volume": 3, "open_oi": 4, "close_oi": 5}
+                    await md_rx.send({"aid": "rtn_data", "data": [{
+                        "charts": {msg["chart_id"]: {"state": msg, "left_id": 0, "right_id": 0, "ready": True}},
+                        "klines": {symbol: {duration: {"last_id": 0, "data": {"0": bar}}}}
+                    }]})
                 if msg["aid"]=="peek_message" and first:
                     first=False
                     await md_rx.send({"aid":"rtn_data","data":[{"mdhis_more_data":False,"quotes":quotes}]})
@@ -68,6 +92,101 @@ def offline_account_api(tmp_path, monkeypatch, request):
         for name in ("get_margin_rates","get_margin_rate_details","get_commission_rates",
                      "get_order_commission_rates","get_position_details"):
             assert not hasattr(api, name)
+
+
+@pytest.mark.parametrize("offline_account_api", ["csv"], indirect=True)
+def test_comma_separated_fronts_registered_in_order(offline_account_api):
+    _, account, _ = offline_account_api
+    # The ABI fixture checks each RegisterFront argument, count and order before Init.
+    assert account.native_status["ready"]
+    assert account.front_url == "tcp://offline:1,tcp://backup:2,tcp://backup:3"
+
+
+def test_wait_update_marks_flat_and_reopen(offline_account_api, monkeypatch):
+    api, account, feed = offline_account_api
+    symbol = "DCE.m2705"
+    pos, funds = api.get_position(symbol), api.get_account()
+    emitted = {}
+    collect = account._notices.collect
+
+    def capture(event, data):
+        # The SDK consumes and prunes unchanged diff members in place.
+        emitted.update(Position=set(data["positions"][symbol]), Account=set(data["accounts"]["CNY"]))
+        return collect(event, data)
+
+    monkeypatch.setattr(account._notices, "collect", capture)
+
+    def until(condition):
+        end = time.time() + 16
+        while not condition():
+            assert api.wait_update(deadline=end) and time.time() < end, account.native_status
+
+    until(lambda: pos.last_price == 100 and pos.position_price_long == pytest.approx(2900 / 30))
+    assert pos.position_profit == 100
+    assert pos.open_price_long == pytest.approx(2800 / 30)
+    assert pos.float_profit == funds.float_profit == pytest.approx(200)
+    assert (pos.volume_long_yd, pos.volume_long_frozen_his, pos.volume_long_frozen_today) == (2, 0, 0)
+    assert pos.orders.keys() == {"1|2|17"}
+    assert account.native_status["profit_algorithm"] == "1"
+    assert account.native_status["valuation_ready"]
+    assert not account.native_status["pending_trade_costs"]
+    quote = api.get_quote(symbol)
+    old = account.native_status["query_generation"]
+    feed.tick(101, "10:01:00.000000")
+    until(lambda: pos.last_price == 101)
+    assert quote.last_price == 101
+    assert api.is_changing(pos, "position_profit") and api.is_changing(funds, "balance")
+    assert pos.last_price == 101
+    assert pos.float_profit == funds.float_profit == pytest.approx(230)
+    assert pos.position_profit == funds.position_profit == 130
+    assert (funds.balance, funds.available, funds.ctp_balance, funds.ctp_available) == (131, 111, 131, 111)
+    assert funds.risk_ratio == pytest.approx(18 / 131)
+    assert account.native_status["query_generation"] == old
+    api.insert_order(symbol, "SELL", "CLOSE", 3, limit_price=101)
+    until(lambda: pos.pos_long == 0)
+    assert api.get_position(symbol) is pos and pos.pos == pos.pos_short == 0
+    # Live volume is already zero. Financials still refer to the query
+    # for three lots, until the respective position and account end markers.
+    assert pos.volume_long == 0 and account.native_status["pending_trade_costs"]
+    assert (pos.open_cost_long, pos.position_cost_long, pos.margin) == (2800, 2900, 18)
+    assert (pos.position_profit, pos.float_profit, pos.market_value) == pytest.approx((130, 230, 3030))
+    assert (funds.balance, funds.close_profit, funds.margin, funds.available) == (131, 0, 18, 111)
+    until(lambda: account.native_status["position_generation"] > old)
+    assert account.native_status["funding_generation"] == old
+    assert (funds.position_profit, funds.margin) == (130, 18)
+    for field in ("margin", "position_profit", "float_profit", "market_value", "position_cost_long",
+                  "open_cost_long", "margin_long", "volume_long_frozen", "volume_long_frozen_his",
+                  "position_price_long", "open_price_long"):
+        assert getattr(pos, field) == 0, field
+    until(lambda: account.native_status["funding_generation"] > old)
+    assert (funds.position_profit, funds.float_profit, funds.margin, funds.risk_ratio) == (0, 0, 0, 0)
+    assert (funds.balance, funds.available, funds.close_profit, funds.frozen_margin) == (131, 129, 130, 2)
+    assert not account.native_status["pending_trade_costs"]
+    assert api.get_position()[symbol] is pos and pos.volume_long_yd == 2
+    # The empty position result cannot supply per-symbol realized profit.
+    assert pos.close_profit == pos.close_profit_by_open == pos.close_profit_by_open_long == 0
+    # Compare actual outgoing keys, before the SDK supplies prototype defaults.
+    schema = json.loads(Path(__file__).with_name("otg_fields.json").read_text())
+    for cls in (Position, Account):
+        keys = set(emitted[cls.__name__])
+        assert set(schema[cls.__name__]["fields"]) == keys
+        public = {k for k in vars(cls(None)) if not k.startswith("_")}
+        assert public - keys == ({"pos", "pos_long", "pos_short"} if cls == Position else set())
+    feed.tick(103, "10:02:00.000000")
+    until(lambda: pos.last_price == 103)
+    assert quote.last_price == 103
+    assert pos.position_profit == pos.float_profit == pos.margin == 0
+    assert not api.is_changing(pos, ["float_profit", "position_profit", "margin"])
+    api.insert_order(symbol, "BUY", "OPEN", 1, limit_price=101)
+    until(lambda: pos.pos_long == 1)
+    assert pos.open_cost_long == pos.position_profit == pos.margin == 0
+    assert funds.balance == 131
+    until(lambda: pos.position_profit == 20)
+    assert api.get_position(symbol) is pos and pos.open_price_long == 101
+    assert pos.open_cost_long == pos.position_cost_long == 1010
+    assert pos.float_profit == 20 and pos.margin == 6
+    until(lambda: funds.margin == 6 and pos.volume_long == 1)
+    assert funds.balance == 151 and funds.available == 143 and pos.margin_long == 6
 
 
 def test_constructor_boots_native_account(offline_account_api):
@@ -105,15 +224,37 @@ def test_constructor_boots_native_account(offline_account_api):
 
     live=api.get_position("DCE.m2705")
     mine=api.insert_order("DCE.m2705","BUY","OPEN",10,limit_price=100,order_id="partial-test")
-    # Real Rust worker and SPI ABI, no strategy-level injection of trade diffs.
+    # This working order alone must cause a funds-only query. The ABI
+    # fixture emits a partial fill inside the next explicit position read.
+    until(lambda: mine.last_msg == "已报单" and account.native_status["funding_generation"] > 1)
+    assert account.native_status["position_generation"] == 1
+    assert account.native_status["query_generation"] == 1
+    assert account.native_status["refresh_errors"] == 0
+    assert account.native_status["last_refresh_error"] is None
+    account.request_refresh()
     until(lambda: mine.volume_left==7 and live.pos_long==6)
     assert mine.status=="ALIVE" and mine.volume_orign==10
     assert mine.last_msg=="已报单"
     assert (live.pos_long_today,live.pos_long_his)==(4,2)
     fills=[t for t in api.get_trade().values() if t.order_id=="partial-test"]
     assert len(fills)==1 and fills[0].volume==3 and fills[0].price==100
+    assert account.native_status["pending_trade_costs"]
+    assert live.volume_long == 6 and live.position_cost_long == 2900
+    # A new quote arrives after the fill but before an admissible position
+    # result. The 1-point move marks three financial lots, not six live lots.
+    requests.tick(101, "10:01:00.000000")
+    until(lambda: live.last_price == 101)
+    assert api.is_changing(live, "position_profit") and api.is_changing(api.get_account(), "balance")
+    assert (live.position_profit, api.get_account().balance) == (130, 131)
     until(lambda: account.native_status["query_generation"]>=2)
-    assert live.volume_long==3 and live.pos_long==6 and mine.volume_left==7
+    assert live.volume_long==6 and live.pos_long==6 and mine.volume_left==7
+    assert account.native_status["funding_generation"] >= 3
+    assert account.native_status["pending_trade_costs"]
+    assert api.get_account().margin == 36  # a later fill does not veto the funds reply
+    assert account.native_status["query_stats"]["rate_limited"] > 0
+    assert account.native_status["query_stats"]["merged"] >= 1
+    assert (live.open_cost_long, live.position_cost_long, live.position_profit) == (2800, 2900, 130)
+    assert api.get_account().balance == 131
     api.cancel_order(mine)
     until(lambda: "ErrorID=78" in mine.last_msg)
     assert mine.status=="ALIVE" and mine.volume_left==7
@@ -123,7 +264,10 @@ def test_constructor_boots_native_account(offline_account_api):
     rejected=api.insert_order("DCE.m2705","BUY","OPEN",10,limit_price=100,order_id="reject-test")
     until(lambda: rejected.status=="FINISHED")
     assert rejected.volume_left==10 and "ErrorID=77" in rejected.last_msg
-    until(lambda: live.volume_long==6)
+    until(lambda: live.volume_long==6 and live.position_cost_long==5900)
+    assert live.position_profit == 160
+    until(lambda: api.get_account().balance == 161)
+    assert api.get_account().position_profit == 160
     assert live.pos_long==6 and mine.status=="FINISHED"
     old_batch=account.native_status["query_generation"]
     account.request_refresh()
@@ -162,7 +306,7 @@ def test_constructor_boots_native_account(offline_account_api):
 @pytest.mark.parametrize("offline_account_api", [True], indirect=True)
 def test_readonly_broker_queries(offline_account_api):
     api, acct, _ = offline_account_api
-    # One pacing budget across baseline reads, on-demand reads, -2/-3 retries and refreshes.
+    # One serialized lane across startup, on-demand reads, -2/-3 retries and refreshes.
     assert api.get_margin_rates("DCE.m2705") == [0.10125, 0.15678]
     assert api.get_settlement_info(20261210,account=acct) == "  中  \r\n"
     previous_generation = acct.native_status["query_generation"]
@@ -200,3 +344,30 @@ def test_readonly_broker_queries(offline_account_api):
     assert api.get_position_details("DCE.a2705") == []
     assert api.get_position("DCE.m2705",account=acct).pos_long == 3
     assert acct.native_status["ready"] and acct.native_status["query_generation"] > previous_generation
+
+@pytest.mark.parametrize("offline_account_api", [True], indirect=True)
+def test_kline_without_explicit_quote(offline_account_api):
+    api, account, feed = offline_account_api
+    pos, funds = api.get_position("DCE.m2705"), api.get_account()
+    # No get_quote() anywhere in this strategy. A chart for a second
+    # contract needs its own Quote and must not replace the held symbol.
+    series = api.get_kline_serial("DCE.a2705", 60, data_length=1)
+    assert series.iloc[-1].close == 2
+    deadline = time.time()+5
+    while {"DCE.m2705","DCE.a2705"} not in feed or not account.native_status["valuation_ready"]:
+        assert api.wait_update(deadline=deadline)
+    assert set(account._quotes) == {"DCE.m2705","DCE.a2705"}
+    assert account._market.tracked == {"DCE.m2705"}
+    assert "DCE.a2705" not in api.get_position()
+    assert feed.charts[0]["duration"] == 60_000_000_000
+    assert feed.charts[0]["ins_list"] == "DCE.a2705"
+    api.get_kline_serial("DCE.m2705", 60, data_length=1)
+    api.get_kline_serial("DCE.a2705", 300, data_length=1)
+    assert feed.count({"DCE.m2705","DCE.a2705"}) == 1
+    assert pos.last_price == 100  # the chart close (2) is not a current quote
+    feed.tick(102, "10:02:00.000000")
+    deadline = time.time()+4
+    while pos.last_price != 102:
+        assert api.wait_update(deadline=deadline)
+    assert pos.position_profit == 160 and funds.balance == 161
+    assert api.is_changing(pos,"position_profit") and api.is_changing(funds,"balance")

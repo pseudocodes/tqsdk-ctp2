@@ -1,4 +1,6 @@
 use super::*;
+#[path = "valuation_tests.rs"]
+mod valuation;
 fn row(today: i32, his: i32) -> Value {
     json!({"exchange":"SHFE","instrument":"rb2701","hedge":"1","unit":"","direction":"2","quantity":today+his,"today":today})
 }
@@ -28,7 +30,7 @@ fn live(b: &mut Book) -> Value {
 #[test]
 fn fills_before_order_and_older_order_reports_converge() {
     let mut b = book();
-    b.refresh(rows(vec![row(0, 5)], vec![], vec![])).unwrap();
+    b.initialize(rows(vec![row(0, 5)], vec![], vec![])).unwrap();
     let r = b
         .insert_intent(
             &json!({"order_id":"mine","volume":10,"exchange_id":"SHFE","instrument_id":"rb2701"}),
@@ -42,12 +44,9 @@ fn fills_before_order_and_older_order_reports_converge() {
     assert_eq!(b.orders["mine"]["traded"], 5);
     assert_eq!(live(&mut b), json!([5, 5, 0, 0]));
     b.order(order(&r, 5, "5"), false).unwrap();
-    b.refresh(rows(
-        vec![row(0, 5)],
-        vec![order(&r, 0, "3")],
-        vec![fill("T1", 3, "0")],
-    ))
-    .unwrap();
+    b.order(order(&r, 0, "3"), false).unwrap();
+    assert!(!b.trade(fill("T1", 3, "0"), true).unwrap());
+    b.position_end(vec![row(0, 5)], 2, 0).unwrap();
     assert_eq!(b.orders["mine"]["status"], "5");
     assert_eq!(b.orders["mine"]["traded"], 5);
     assert_eq!(live(&mut b), json!([5, 5, 0, 0]));
@@ -55,21 +54,18 @@ fn fills_before_order_and_older_order_reports_converge() {
 #[test]
 fn closing_fills_apply_only_once_across_query_and_push() {
     let mut b = book();
-    b.refresh(rows(vec![row(2, 5)], vec![], vec![])).unwrap();
+    b.initialize(rows(vec![row(2, 5)], vec![], vec![])).unwrap();
     b.trade(fill("Y", 3, "1"), true).unwrap();
-    b.refresh(rows(
-        vec![row(2, 5)],
-        vec![],
-        vec![fill("Y", 3, "1"), fill("T", 1, "3")],
-    ))
-    .unwrap();
+    b.position_end(vec![row(2, 5)], 2, 0).unwrap();
+    assert!(!b.trade(fill("Y", 3, "1"), true).unwrap());
+    b.trade(fill("T", 1, "3"), true).unwrap();
     assert!(!b.trade(fill("T", 1, "3"), true).unwrap());
     assert_eq!(live(&mut b), json!([1, 2, 0, 0]));
 }
 #[test]
 fn initial_history_seeds_ids_without_adding_fills_to_current_positions() {
     let mut b = book();
-    b.refresh(rows(
+    b.initialize(rows(
         vec![row(3, 0)],
         vec![order("15", 3, "1")],
         vec![fill("old", 3, "0")],
@@ -84,27 +80,31 @@ fn initial_history_seeds_ids_without_adding_fills_to_current_positions() {
 #[test]
 fn persistent_query_discrepancies_are_visible_without_replacing_live_quantities() {
     let mut b = book();
-    b.refresh(rows(vec![row(0, 5)], vec![], vec![])).unwrap();
+    b.initialize(rows(vec![row(0, 5)], vec![], vec![])).unwrap();
     b.trade(fill("T1", 2, "0"), true).unwrap();
     for (quiet, followup, blocked) in [
         (false, false, false),
         (true, true, false),
         (true, false, true),
     ] {
-        b.refresh(rows(vec![row(0, 5)], vec![], vec![])).unwrap();
-        assert_eq!(b.audit(quiet), followup);
+        assert_eq!(
+            b.position_end(vec![row(0, 5)], 2, usize::from(quiet))
+                .unwrap(),
+            followup
+        );
         assert_eq!(b.blocked.contains("SHFE.rb2701"), blocked);
         assert_eq!(live(&mut b), json!([2, 5, 0, 0]));
     }
-    b.refresh(rows(vec![row(2, 5)], vec![], vec![])).unwrap();
-    assert!(!b.audit(true));
+    let mut corrected = row(2, 5);
+    corrected["opened"] = json!(2);
+    assert!(!b.position_end(vec![corrected], 3, 1).unwrap());
     assert!(b.blocked.is_empty());
 }
 
 #[test]
 fn two_spread_legs_do_not_count_as_two_parent_lots() {
     let mut b = book();
-    b.refresh(rows(vec![], vec![], vec![])).unwrap();
+    b.initialize(rows(vec![], vec![], vec![])).unwrap();
     // Each leg can carry the same exchange order id and trade id.
     let mut left = fill("F", 1, "0");
     let mut right = left.clone();

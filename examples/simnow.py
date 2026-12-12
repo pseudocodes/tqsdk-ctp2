@@ -7,7 +7,11 @@ from tqsdk_ctp2 import TqCtp2
 
 SYMBOL = "CFFEX.TL2703"
 POSITION_FIELDS = ["pos_long_today", "pos_long_his", "pos_short_today", "pos_short_his",
-                   "pos_long", "pos_short", "volume_long", "volume_short", "position_profit"]
+                   "pos_long", "pos_short", "volume_long", "volume_short",
+                   "open_price_long", "open_price_short", "position_price_long",
+                   "position_price_short", "float_profit", "position_profit", "margin", "market_value"]
+ACCOUNT_FIELDS = ["position_profit", "float_profit", "close_profit", "balance", "available",
+                  "margin", "risk_ratio", "ctp_balance", "ctp_available"]
 
 
 def simnow_api():
@@ -29,17 +33,22 @@ def main(symbol=SYMBOL, verify_flat=False):
         if verify_flat:
             working = sum(o.status == "ALIVE" and o.exchange_id + "." + o.instrument_id == symbol
                           for o in api.get_order().values())
-            print("verified", symbol, "live", position.pos_long, position.pos_short,
-                  "query", position.volume_long, position.volume_short, "working", working, flush=True)
-            if any((position.pos_long, position.pos_short, position.volume_long, position.volume_short, working)):
+            long_lots = position.volume_long + position.get("volume_long_other", 0)
+            print("verified", symbol, "long/short", long_lots, position.volume_short, "working", working, flush=True)
+            if any((long_lots, position.volume_short, working)):
                 raise RuntimeError("contract is not flat")
             return
+        funds = api.get_account()
+        print(funds.currency, "initial balance", funds.balance, "available", funds.available, flush=True)
         notices = TqNotify(api)
         while True:
             api.wait_update()
             for field in POSITION_FIELDS:
                 if api.is_changing(position, field):
                     print(symbol, field, getattr(position, field), flush=True)
+            for field in ACCOUNT_FIELDS:
+                if api.is_changing(funds, field):
+                    print(funds.currency, field, getattr(funds, field), flush=True)
             for notice in notices.get_notifies():
                 print(notice["code"], notice["level"], notice["content"], flush=True)
 

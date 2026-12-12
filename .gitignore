@@ -12,3 +12,4 @@ __pycache__/
 !/vendor/ctp/6.7.13/linux-x86_64/*.so
 /.github/modernize/
 .DS_Store
+/docs/

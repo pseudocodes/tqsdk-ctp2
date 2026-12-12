@@ -52,6 +52,14 @@ python scripts/build_wheel.py --target x86_64-apple-darwin -i python3
 
 首次发布前，在 PyPI 以项目所有者身份创建 [Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)。项目名为 `tqsdk-ctp2`，GitHub owner 为 `pseudocodes`，仓库为 `tqsdk-ctp2`，workflow 文件名为 `publish.yml`，environment 为 `pypi`。仓库的 `pypi` 环境仅允许 `v*` 标签部署。无需在 GitHub 保存 PyPI API token。
 
-在 Cargo.toml 中设置拟发布版本，更新 Cargo.lock 并合并，确认构建测试通过，再为同一提交创建并发布 GitHub Release。标签使用 Python 包版本，例如版本 `0.1.1` 对应 `v0.1.1`。草稿、单独推送标签、普通提交或手动运行均不上传 PyPI。发布工作流按标签指向的完整提交 SHA 查找本仓库 main 成功构建的 `verified-distributions`，核对标签、包版本和全部文件，再以相同的不可变 artifact ID 交给 PyPI 作业。缺失或过期时，先重新运行该提交的 main 构建，再重试发布流程。
+在 Cargo.toml 中设置拟发布版本，更新 Cargo.lock 并合并，确认构建测试通过，再为同一提交创建并发布 GitHub Release。标签使用 Python 包版本，例如版本 `0.1.1` 对应 `v0.1.1`。草稿、单独推送标签、普通提交和 main 上的手动演练均不上传 PyPI。发布工作流按标签指向的完整提交 SHA 查找本仓库 main 成功构建的 `verified-distributions`，核对标签、包版本和全部文件，再以相同的不可变 artifact ID 交给 PyPI 作业。缺失或过期时，先重新运行该提交的 main 构建，再重试发布流程。
 
 演练时，在 Actions → Publish verified packages → Run workflow 选择 main，输入预期的版本标签（例如 `v0.1.1`）。演练会验证同一提交的构建产物，跳过 PyPI 上传。项目源码和厂商 CTP 运行库的许可范围见根目录 LICENSE 和 NOTICE。
+
+### 签名服务中断后恢复发布
+
+保留原版本标签、GitHub Release 和成功构建的产物。将恢复用工作流提交到 main，在该提交上创建独立的发布标签，例如 `v0.1.1-publish.1`。这个标签只标识执行恢复的代码，不改变 Python 包版本。不要为该标签创建新的 GitHub Release。
+
+在 **Publish verified packages → Run workflow** 中选择恢复标签，填写原版本标签（例如 `v0.1.1`）并勾选 `recover`。工作流会解析原标签指向的提交，从其成功的 main 构建取得发行文件，与原 GitHub Release 的文件名、大小和 SHA-256 逐一核对。每个文件单独签名，临时错误只重试该文件。成功的签名保存 7 天，期间可用 **Re-run failed jobs** 补齐余下签名。
+
+所有签名就绪后，上传作业会验证签名者、文件内容和哈希，使用相同的 PyPI Trusted Publisher 上传文件及其签名。PyPI 上已有的同名文件只在哈希一致时跳过。发生冲突时停止发布。PyPI 上的签名来源会显示实际执行恢复的工作流标签。
