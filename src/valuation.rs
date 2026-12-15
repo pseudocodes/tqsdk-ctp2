@@ -1,5 +1,12 @@
 //! CTP reports live lots and query-based financials on different clocks.
 //! No trade price, provisional fee or estimated margin enters the query basis.
+#[path = "market_time.rs"]
+pub(crate) mod market_time;
+
+#[cfg(test)]
+#[path = "market_time_tests.rs"]
+mod market_time_tests;
+
 use crate::book::{n, query_lots, s, LotKey};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -317,6 +324,7 @@ impl Account {
 
 #[derive(Default)]
 pub(crate) struct Valuation {
+    prices: Option<market_time::Prices>,
     positions: BTreeMap<String, Position>,
     dirty: BTreeSet<String>,
     pending_quotes: BTreeSet<String>,
@@ -327,9 +335,15 @@ pub(crate) struct Valuation {
     status_changed: bool,
 }
 impl Valuation {
+    fn ensure_position(&mut self, sym: &str) {
+        if !self.positions.contains_key(sym) {
+            self.positions.insert(sym.to_owned(), Position::default());
+            self.seed_price(sym);
+        }
+    }
     pub fn trade(&mut self, k: &LotKey) {
         let sym = symbol(k);
-        self.positions.entry(sym.clone()).or_default();
+        self.ensure_position(&sym);
         self.dirty.insert(sym);
         self.pending_trades = true;
     }
@@ -340,7 +354,7 @@ impl Valuation {
         let mut active = BTreeSet::new();
         for (k, lots) in live {
             let sym = symbol(k);
-            self.positions.entry(sym.clone()).or_default();
+            self.ensure_position(&sym);
             if *lots != (0, 0) {
                 active.insert((sym, group(k.4, &k.2)));
             }
@@ -349,7 +363,8 @@ impl Valuation {
         for r in rows {
             let sym = format!("{}.{}", s(r, "exchange"), s(r, "instrument"));
             let i = group(s(r, "direction") == "2", s(r, "hedge"));
-            let pos = self.positions.entry(sym.clone()).or_default();
+            self.ensure_position(&sym);
+            let pos = self.positions.get_mut(&sym).unwrap();
             let b = &mut pos.sides[i];
             if reported.insert((sym, i)) {
                 *b = Side::default();
@@ -426,6 +441,10 @@ impl Valuation {
     pub fn feed(&mut self, quotes: &Value) {
         if let Some(deltas) = quotes.as_object() {
             for (sym, delta) in deltas {
+                if self.prices.is_some() {
+                    self.timed_quote(sym, delta);
+                    continue;
+                }
                 if let Some(p) = self.positions.get_mut(sym) {
                     // No valid new quote means no synthetic move back to the
                     // query price. Keep the last mark until pricing resumes.

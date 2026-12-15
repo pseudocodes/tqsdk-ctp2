@@ -2,13 +2,13 @@
 
 把 CTP 账户接入原版 TqSdk。策略只需在创建 `TqApi` 时传入 `TqCtp2`，之后照常使用 `get_position()`、`get_account()`、`insert_order()`、`cancel_order()` 和 `wait_update()`。
 
-**从 `tqsdk_ctp2` 导入 `TqCtp2`，从 `tqsdk` 导入 `TqApi` 和 `TqAuth`。** Python 侧复用 TqSdk 的行情连接和对象更新机制。每个账户由独立的 Rust 工作线程调用 CTP TraderApi 处理登录、交易回报和柜台查询，并根据 TqSdk 的报价在本地估值。无需改动 tqsdk-python 源码。
+**从 `tqsdk_ctp2` 导入 `TqCtp2`，从 `tqsdk` 导入 `TqApi` 和 `TqAuth`。** 每个账户由独立的 Rust 工作线程调用 CTP TraderApi 处理登录、交易回报和柜台查询。默认使用天勤 Quote 估值，可选接入 [CTP 深度行情](#ctp-深度行情)。无需改动 tqsdk-python 源码。
 
-[安装](#安装) · [快速开始](#快速开始) · [升级到 0.2.0](#升级到-020) · [账户参数](#账户参数) · [持仓与权益](#持仓与权益) · [交易与通知](#交易与通知) · [柜台查询](#柜台查询) · [刷新与流控](#刷新与流控) · [排查问题](#排查问题) · [构建与验证](#构建与验证)
+[安装](#安装) · [快速开始](#快速开始) · [升级到 0.2.1](#升级到-021) · [账户参数](#账户参数) · [CTP 深度行情](#ctp-深度行情) · [持仓与权益](#持仓与权益) · [交易与通知](#交易与通知) · [柜台查询](#柜台查询) · [刷新与流控](#刷新与流控) · [排查问题](#排查问题) · [构建与验证](#构建与验证)
 
 ## 安装
 
-当前仓库版本为 **0.2.0**，依赖 `tqsdk==3.10.6`，使用 `ctp2rs 0.1.12-alpha.1` 和 CTP 6.7.13。建议在独立的 Python 虚拟环境中安装。
+当前仓库版本为 **0.2.1**，依赖 `tqsdk==3.10.6`，使用 `ctp2rs 0.1.12-alpha.1` 和 CTP 6.7.13。建议在独立的 Python 虚拟环境中安装。
 
 从 PyPI 安装已发布版本，并检查实际安装的版本号。
 
@@ -17,7 +17,7 @@ python -m pip install --upgrade tqsdk-ctp2
 python -c "from importlib.metadata import version; print(version('tqsdk-ctp2'), version('tqsdk'))"
 ```
 
-如果需要运行本页的 0.2.0 功能，而包索引提供的仍是旧版，可以在本仓库根目录执行 `python -m pip install .`。从源码安装需要 Rust 工具链，详见[构建与验证](#构建与验证)。
+如果包索引尚未提供 0.2.1，可以在本仓库根目录执行 `python -m pip install .`。从源码安装需要 Rust 工具链，详见[构建与验证](#构建与验证)。
 
 | 平台 | 标准 CPython 3.10–3.14 | 随包 CTP 运行库 |
 | --- | --- | --- |
@@ -78,12 +78,15 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 | 运行命令 | 用途 |
 | --- | --- |
 | `python examples/simnow.py --symbol CFFEX.TL2703` | [观察持仓、资金与通知](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow.py)，使用标准环境前置 30002 |
+| `python examples/simnow_depth.py --symbol SHFE.au2702 SHFE.ag2702` | 第一套 SimNow 环境，交易前置 30001、行情前置 30011。批量订阅、观察更新、退订与重订，不发单、不撤单 |
 | `python examples/simnow_7x24_queries.py --trace` | [连续查询四类柜台数据](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow_7x24_queries.py)，使用 7×24 环境前置 40001。可用 `--symbol` 和 `--order-symbol` 更换合约 |
 | `python examples/simnow_native.py` | [仅检查原生会话](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/examples/simnow_native.py)，读取初始账户快照后退出。只需要 SimNow 凭据，不启动 TqApi 或行情连接 |
 
 上述地址和合约均为示例。请按使用环境确认前置可用性和合约挂牌情况。标准环境与 7×24 环境应分别配置。
 
-## 升级到 0.2.0
+## 升级到 0.2.1
+
+从 0.2.0 升级时，原有账户配置无需修改，默认继续使用天勤 `Quote` 估值。如需同时使用 [CTP 深度行情](#ctp-深度行情)，请保留交易前置 `front_url`，另设行情前置 `md_front_url`，再通过 `api.sub_market_data()` 订阅合约。
 
 从 0.1.1 升级时，建议先检查以下三处。完整变更见 [CHANGELOG](https://github.com/pseudocodes/tqsdk-ctp2/blob/main/CHANGELOG.md)。
 
@@ -93,12 +96,12 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 
 ## 账户参数
 
-构造函数签名如下。星号后的选项只接受关键字传参。
+前六个必填参数后用 `**configs` 接收表中的关键字选项。也可用 `TqCtp2(**config)` 展开一份配置字典。未知选项在构造时被拒绝。
 
 ```text
 TqCtp2(
     account_id, password, front_broker, front_url, app_id, auth_code,
-    *, library_path=None, production_mode=True, timeout=45, user_product_info=""
+    **configs
 )
 ```
 
@@ -111,7 +114,9 @@ TqCtp2(
 | `front_url` | 单个或多个完整的 `tcp://host:port`，支持字符串、列表和元组 |
 | `app_id`、`auth_code` | 程序化接入认证信息，分别最多 32、16 字节 |
 | `library_path` | 自备的兼容 TraderApi 动态库路径。优先级依次为显式参数、环境变量 `TQCTP2_TRADER_LIBRARY`、随包交易库 |
-| `production_mode` | 传给厂商 TraderApi 创建函数的模式参数，默认 `True`。连接哪套柜台取决于前置和账号 |
+| `md_front_url` | 可选行情前置。格式与 `front_url` 相同，默认 `None`。只配置行情前置无法启动账户 |
+| `md_library_path` | 可选兼容 MdApi 库。优先级为显式路径、环境变量 `TQCTP2_MD_LIBRARY`、随包行情库。仅在启用 MD 时使用 |
+| `production_mode` | 传给厂商 TraderApi 和 MdApi 创建函数的模式参数，默认 `True`。连接哪套柜台取决于前置和账号 |
 | `timeout` | 初始化总超时，单位秒，允许 1–55，默认 45。也影响主动查询的等待预算 |
 | `user_product_info` | 可选 ASCII 产品标识，认证和登录请求均填写。取第一个空字符前的内容，最多 10 字节 |
 
@@ -139,6 +144,33 @@ fronts = ["tcp://182.254.243.31:30001", "tcp://182.254.243.31:30002"]
 - 同一 `TqCtp2` 实例只允许一个活动会话，不支持回测。使用 `TqMultiAccount` 时，交易和查询方法需要明确传入 `account=acct`。
 - 退出 `with` 会关闭本地会话，不会撤销柜台上的活动委托。交易连接断开后当前会话终止，重新连接时需核对已有委托和当日成交。
 
+## CTP 深度行情
+
+从 0.2.1 起，配置了 `md_front_url` 的账户会在交易会话就绪后启动 MdApi，复用该账户的登录信息。请确保两个前置和动态库属于可信的同一环境。天勤连接、合约服务和 TqAuth 仍需正常初始化。
+
+```python
+from tqsdk import TqApi
+from tqsdk_ctp2 import Depth, TqCtp2
+
+# td 是含六个必填参数的账户配置，auth 是已创建的 TqAuth。
+acct = TqCtp2(**td, md_front_url="tcp://182.254.243.31:30011")
+with TqApi(account=acct, auth=auth) as api:
+    symbol = "SHFE.au2702"  # 换成有行情的挂牌合约
+    depth: Depth = api.sub_market_data(symbol, account=acct, timeout=30)
+    try:
+        print(depth.datetime, depth.last_price, depth.bid_price1, depth.ask_price1)
+        while api.wait_update():
+            if depth.state == "live" and api.is_changing(depth, "seq"):
+                print(depth.datetime, depth.last_price)
+    finally:
+        api.unsub_market_data(symbol, account=acct)
+```
+
+- 仅在挂载带 MD 的账户时，当前 API 才有这两个同步方法。多账户传入 `account=acct`。单个合约返回 `Depth`，非空列表或元组按原顺序返回活引用列表。重复订阅复用对象，不增加引用计数。
+- 订阅等待合约资料、前置确认及本轮第一帧，默认总计 30 秒。无需先调 `get_quote()`。超时抛出 `TqTimeoutError`，柜台拒绝抛出 `Ctp2Error`。批量失败只撤销本次新增的需求。
+- 退订后本地停止接受该合约的 MD 价格。继续调用 `wait_update()`，通过原引用的 `state` 观察 `unsubscribed`。连接断开时进入 `disconnected`，重登后只恢复仍有需求的合约。最近一次盘口可能保留，使用前检查 `state == "live"`。用 `acct.native_status["md"]` 查看阶段、连接代次、接收帧数及最近错误。
+- `Depth` 和天勤 `Quote` 分别更新。订阅 MD 不改写天勤盘口、Tick 或 K 线。双源估值仅接受本账户的有效价格，按行情时间比较，同一时间保留先采纳的价格。行情回放时间倒退或交易日不符时，Depth 可能变化而持仓估值不变。公开 Depth 提供最新快照，高频时 `seq` 允许跳号。
+
 ## 持仓与权益
 
 ### 一笔成交如何反映到账户上
@@ -161,7 +193,7 @@ fronts = ["tcp://182.254.243.31:30001", "tcp://182.254.243.31:30002"]
 
 原始行情直接返回。Rust 每 500 毫秒检查一次变价，重算涉及的持仓并汇总人民币账户。因此 Quote 与对应估值可能出现在不同的 `wait_update()` 中。行情中断或必要参数缺失时，先看 `valuation_ready` 和 `missing_quotes`。
 
-| 字段 | 0.2.0 的计算口径 |
+| 字段 | 0.2.1 的计算口径 |
 | --- | --- |
 | `pos_long_today/his`、`pos_short_today/his` | 投机多空实时今昨仓。对应的 `volume_*` 今昨手数使用同一份实时记录 |
 | `pos_long`、`pos_short`、`pos` | TqSdk 根据上述今昨手数派生。净仓为零仍可能有多空两侧持仓 |
@@ -335,7 +367,7 @@ print("仍待核对", status["pending_trade_costs"])
 python -m pip install "maturin>=1.16,<2" "tqsdk==3.10.6" pytest
 python scripts/build_wheel.py -i python
 python scripts/verify_wheels.py
-python -m pip install --force-reinstall --no-index --no-deps --find-links dist "tqsdk-ctp2==0.2.0"
+python -m pip install --force-reinstall --no-index --no-deps --find-links dist "tqsdk-ctp2==0.2.1"
 python scripts/check_wheel.py
 cargo test --locked --lib
 python -m pytest -q tests

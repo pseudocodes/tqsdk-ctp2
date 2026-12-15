@@ -1,0 +1,126 @@
+// Network-free counterpart of the bundled 6.7.13 CTP MdApi.
+#include "ThostFtdcMdApi.h"
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+
+static std::mutex lock;
+static CThostFtdcMdSpi *sink;
+static int counts[5];  // login, subscribed IDs, unsubscribed IDs, releases, subscribe calls
+
+static void send(const char *id, const char *stamp, int ms, double price, const char *day) {
+    CThostFtdcDepthMarketDataField f{};
+    strcpy(f.InstrumentID, id);
+    strcpy(f.TradingDay, day);
+    strcpy(f.ActionDay, "20261211");
+    strcpy(f.UpdateTime, stamp);
+    f.UpdateMillisec = ms;
+    f.LastPrice = price;
+    f.Volume = 123;
+    f.Turnover = 321.5;
+    f.OpenInterest = 412;
+    f.PreSettlementPrice = 95;
+    f.AskPrice1 = 103;
+    f.BidPrice1 = 101;
+    f.AskVolume1 = 3;
+    f.BidVolume1 = 4;
+    f.AskPrice2 = std::numeric_limits<double>::max();
+    f.BidPrice5 = 97;
+    f.BidVolume5 = 10;
+    if (sink) sink->OnRtnDepthMarketData(&f);
+}
+
+extern "C" int md_count(int i) {
+    std::lock_guard<std::mutex> guard(lock);
+    return counts[i];
+}
+extern "C" void md_tick(const char *id, const char *stamp, int ms, double px, const char *day) {
+    std::lock_guard<std::mutex> guard(lock);
+    send(id, stamp, ms, px, day);
+}
+extern "C" void md_disconnect() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (sink) sink->OnFrontDisconnected(0x1001);
+}
+
+class Fixture final : public CThostFtdcMdApi {
+    int fronts = 0;
+    bool deny = false;
+public:
+    void RegisterSpi(CThostFtdcMdSpi *p) override {
+        std::lock_guard<std::mutex> guard(lock);
+        sink = p;
+    }
+    void RegisterFront(char *p) override {
+        if (!strcmp(p, "tcp://deny:1")) {deny = true; fronts = 2; return;}
+        assert(!strcmp(p, fronts++ == 0 ? "tcp://md:1" : "tcp://backup:2"));
+    }
+    void Init() override {
+        std::lock_guard<std::mutex> guard(lock);
+        assert(fronts == 2);
+        sink->OnFrontConnected();
+    }
+    void Release() override {
+        std::lock_guard<std::mutex> guard(lock);
+        assert(!sink);
+        ++counts[3];
+        delete this;
+    }
+    int ReqUserLogin(CThostFtdcReqUserLoginField *p, int n) override {
+        std::lock_guard<std::mutex> guard(lock);
+        assert(!strcmp(p->BrokerID, "9999") && !strcmp(p->UserID, "offline"));
+        assert(!strcmp(p->Password, "example") && !strcmp(p->UserProductInfo, "0123456789"));
+        ++counts[0];
+        CThostFtdcRspUserLoginField login{};
+        strcpy(login.TradingDay,"20261211");
+        CThostFtdcRspInfoField err{};
+        err.ErrorID = deny ? 3 : 0;
+        sink->OnRspUserLogin(&login,&err,0,true);
+        return 0;
+    }
+    int SubscribeMarketData(char **ids, int n) override {
+        std::lock_guard<std::mutex> guard(lock);
+        ++counts[4];
+        counts[1] += n;
+        for (int i = 0; i < n; ++i) {
+            const char *id = ids[i];
+            assert(!strchr(id, '.'));
+            CThostFtdcSpecificInstrumentField item{};
+            strcpy(item.InstrumentID,id);
+            CThostFtdcRspInfoField err{};
+            if (!strcmp(id,"SP m2701&m2705")) err.ErrorID = 42;
+            // A frame may race the acknowledgement.
+            if (!strcmp(id, "m2705")) send(id,"10:00:02",100,102,"20261211");
+            sink->OnRspSubMarketData(&item,&err,0,i+1 == n);
+            if (!strcmp(id, "IF2703") || !strcmp(id, "m2705") || err.ErrorID) continue;
+            double price = !strncmp(id, "SP ",3) ? std::numeric_limits<double>::max() : 104;
+            send(id,"10:00:02",101,price,"20261211");
+        }
+        return 0;
+    }
+    int UnSubscribeMarketData(char **ids, int n) override {
+        std::lock_guard<std::mutex> guard(lock);
+        counts[2] += n;
+        for (int i=0;i<n;++i) {
+            CThostFtdcSpecificInstrumentField item{};
+            strcpy(item.InstrumentID, ids[i]);
+            sink->OnRspUnSubMarketData(&item,nullptr,0,i+1 == n);
+            send(ids[i],"14:00:00",0,999,"20261211");
+        }
+        return 0;
+    }
+    int Join() override {return 0;}
+    const char *GetTradingDay() override {return "20261211";}
+    void RegisterNameServer(char *) override {abort();}
+    void RegisterFensUserInfo(CThostFtdcFensUserInfoField *) override {abort();}
+    int SubscribeForQuoteRsp(char **, int) override {abort();}
+    int UnSubscribeForQuoteRsp(char **, int) override {abort();}
+    int ReqUserLogout(CThostFtdcUserLogoutField *, int) override {abort();}
+    int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField *, int) override {abort();}
+};
+CThostFtdcMdApi *CThostFtdcMdApi::CreateFtdcMdApi(const char *path, bool udp, bool multicast, bool production) {
+    assert(path && *path && !udp && !multicast && production);
+    return new Fixture;
+}

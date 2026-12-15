@@ -12,7 +12,7 @@ from tqsdk import TqApi, TqAuth, TqChan, TqMultiAccount, TqNotify
 from tqsdk_ctp2 import Ctp2Error, TqCtp2, ctp_symbol
 from tqsdk.data_extension import DataExtension
 from tqsdk.objs import Account, Position
-from vendor_fixture import build
+from vendor_fixture import build, build_md
 
 
 class Feed(list):
@@ -28,13 +28,21 @@ def offline_account_api(tmp_path, monkeypatch, request):
         pytest.skip("the C++ mock uses the Unix toolchain")
     assert not hasattr(TqApi, "get_margin_rates")
     query_only = getattr(request, "param", False)
+    md = None
+    options = {}
+    if query_only in ("md", "md-deny", "md-missing", "md-first", "md-last"):
+        options["md_front_url"] = ("tcp://deny:1" if query_only == "md-deny"
+                                   else "tcp://md:1, tcp://md:1, tcp://backup:2")
+        if query_only != "md-missing":
+            md = build_md(tmp_path)
+        options["md_library_path"] = md._name if md else str(tmp_path / "missing.so")
     if query_only:
         fronts = ["tcp://offline:1", "tcp://backup:2", "tcp://backup:3"]
         lib = build(tmp_path, forbid_trade_requests=True, expected_fronts=fronts)
         front_url = ", ".join(fronts + [fronts[0]]) if query_only == "csv" else fronts
         account = TqCtp2("offline", "example", "9999", front_url=front_url,
                          app_id="app", auth_code="code", library_path=str(lib),
-                         user_product_info="0123456789extra")
+                         user_product_info="0123456789extra", **options)
     else:
         lib = build(tmp_path)
         account = TqCtp2("offline", "example", "9999", "tcp://offline:1", "app", "code",
@@ -43,6 +51,15 @@ def offline_account_api(tmp_path, monkeypatch, request):
     assert account._account_auth=={"feature":None,"account_id":None,"auto_add":False}
     requests=Feed()
     requests.charts = []
+    requests.md = md
+    accounts = [account]
+    if query_only in ("md-first", "md-last"):
+        peer_dir = tmp_path / "peer"
+        peer_dir.mkdir()
+        peer_lib = build(peer_dir, forbid_trade_requests=True, expected_fronts=["tcp://second:1"])
+        requests.peer = TqCtp2("offline", "example", "9999", "tcp://second:1", "app", "code",
+                               library_path=str(peer_lib), user_product_info="0123456789")
+        accounts.insert(1 if query_only == "md-first" else 0, requests.peer)
 
     instruments = {"DCE.m2705":"FUTURE", "DCE.a2705":"FUTURE", "CFFEX.IF2703":"FUTURE",
                    "DCE.SP m2701&m2705":"COMBINE", "SHFE.SP au2610&au2704":"FUTURE_COMBINE"}
@@ -53,7 +70,7 @@ def offline_account_api(tmp_path, monkeypatch, request):
     def connections(api):
         # Replace external TQ transports and credentials only; the account class, worker,
         # query protocol, readiness gate, diff merger and close path are real.
-        api._account=TqMultiAccount([api._account])
+        api._account=TqMultiAccount(accounts)
         assert api._check_account_auth(account)
         md_tx,md_rx,tx,rx=[TqChan(api) for _ in range(4)]
         requests.channel = md_rx
@@ -89,6 +106,9 @@ def offline_account_api(tmp_path, monkeypatch, request):
         with TqApi(account=account,auth=auth,debug=False,disable_print=True) as api:
             yield api, account, requests
         assert account.native_status["phase"]=="closed"
+        assert not hasattr(api, "sub_market_data") and not hasattr(api, "unsub_market_data")
+        if md:
+            assert md.md_count(3) == md.md_count(0)
         for name in ("get_margin_rates","get_margin_rate_details","get_commission_rates",
                      "get_order_commission_rates","get_position_details"):
             assert not hasattr(api, name)

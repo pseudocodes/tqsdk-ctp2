@@ -451,6 +451,9 @@ impl Book {
         self.previous_quiet = self.different.clone();
         self.different != self.blocked
     }
+    pub fn generation(&self) -> u64 {
+        self.seq
+    }
     pub fn publish(&mut self) -> Value {
         self.seq += 1;
         self.valuation.sync_live(&self.orders, &self.live);

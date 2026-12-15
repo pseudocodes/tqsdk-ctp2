@@ -67,6 +67,9 @@ pub enum SpiEvent {
     Error(i32, i32),
 }
 pub trait Driver {
+    fn md(&self) -> Option<&crate::md::Link> {
+        None
+    }
     fn request(&self, phase: Phase, id: i32) -> i32;
     fn margin(&self, exchange: &str, instrument: &str, id: i32) -> i32;
     fn records(
@@ -261,6 +264,13 @@ pub fn drive<D: Driver>(
     if out.send(runtime_snapshot(&mut book, &reads)).is_err() {
         return Ok(());
     }
+    let md = d.md();
+    let _worker = md.and_then(|link| {
+        book.valuation.enable_timed_prices(&book.day);
+        link.start(book.day.parse().expect("validated TD day"))
+    });
+    let disabled = crossbeam_channel::never();
+    let prices = md.map_or(&disabled, |link| &link.prices_ready);
     let mut next_mark = Instant::now() + MARK_INTERVAL;
     loop {
         if stop.try_recv().is_ok() {
@@ -269,7 +279,9 @@ pub fn drive<D: Driver>(
         let now = Instant::now();
         if now >= next_mark {
             if let Some(marks) = book.valuation.refresh_quotes() {
-                if out.send(json!({"kind":"mark","marks":marks})).is_err() {
+                if let Some(link) = md {
+                    link.send_mark(out, book.generation(), marks)?;
+                } else if out.send(json!({"kind":"mark","marks":marks})).is_err() {
                     return Ok(());
                 }
             }
@@ -282,6 +294,10 @@ pub fn drive<D: Driver>(
         let wait = wake.saturating_duration_since(Instant::now());
         let ev = crossbeam_channel::select! {
             recv(stop)->_=>return Ok(()),
+            recv(prices)->_=>{
+                if let Some(link)=md {link.feed(&mut book.valuation);}
+                continue;
+            },
             recv(commands)->v=>{
                 let p=v.map_err(|_| "native command channel closed")?;
                 if p["aid"]=="market" {

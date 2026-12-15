@@ -292,3 +292,26 @@ def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1
     subprocess.run(cmd,check=True)
     return library
 
+
+
+def build_md(out):
+    """Compile a real MdApi ABI fixture with controllable depth and connection callbacks."""
+    import ctypes
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version=1", "--locked"], cwd=Path(__file__).resolve().parents[1]
+    ))
+    manifest = next(p["manifest_path"] for p in metadata["packages"] if p["name"] == "ctp2rs")
+    sdk = Path(manifest).parent / "api/ctp/v6.7.13"
+    mac = sys.platform == "darwin"
+    header = next(p for p in sdk.rglob("ThostFtdcMdApi.h")
+                  if ("MacOS" if mac else "linux64") in str(p) and ".framework" not in str(p))
+    library = out / ("fixture_md.dylib" if mac else "fixture_md.so")
+    cmd = [os.getenv("CXX", "c++"), "-std=c++17", "-I", str(header.parent),
+           str(Path(__file__).with_name("fixture_md.cpp")), "-o", str(library)]
+    cmd += ["-dynamiclib", "-arch", platform.machine()] if mac else ["-shared", "-fPIC"]
+    subprocess.run(cmd, check=True)
+    lib = ctypes.CDLL(str(library))
+    lib.md_tick.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_double, ctypes.c_char_p]
+    lib.md_tick.restype = lib.md_disconnect.restype = None
+    lib.md_count.argtypes = [ctypes.c_int]
+    return lib

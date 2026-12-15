@@ -362,6 +362,7 @@ impl TraderSpi for Spi {
     reply!(on_rsp_qry_trade, CThostFtdcTradeField, Trades, trade_row);
 }
 struct Gateway<'a> {
+    md: Option<crate::md::Link>,
     api: TraderApi,
     cfg: &'a Config,
     // Enabled only for diagnostics. No account, contract, payload or credentials are logged.
@@ -386,6 +387,9 @@ impl Gateway<'_> {
     }
 }
 impl Driver for Gateway<'_> {
+    fn md(&self) -> Option<&crate::md::Link> {
+        self.md.as_ref()
+    }
     fn records(&self, kind: RowKind, exchange: &str, instrument: &str, id: i32) -> i32 {
         macro_rules! request {
             ($ty:ty) => {{
@@ -525,6 +529,7 @@ pub fn run(
     quit: &Receiver<()>,
     out: &Sender<Value>,
     commands: &Receiver<Value>,
+    md: Option<crate::md::Link>,
 ) -> Result<(), String> {
     if !Path::new(&c.library).is_file() {
         return Err("CTP trader library not found; set TQCTP2_TRADER_LIBRARY".into());
@@ -554,6 +559,7 @@ pub fn run(
     api.subscribe_public_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK);
     api.init();
     let driver = Gateway {
+        md,
         api,
         cfg: &c,
         previous_query: (std::env::var("TQCTP2_TRACE_QUERIES").as_deref() == Ok("1"))

@@ -1,6 +1,7 @@
 mod book;
 mod gateway;
 mod margin;
+mod md;
 mod orders;
 mod pacing;
 mod queries;
@@ -110,6 +111,7 @@ fn product_info(value: &str) -> Result<TThostFtdcProductInfoType, &'static str> 
 #[pyclass]
 struct NativeSession {
     events: Receiver<Value>,
+    md: Option<md::Client>,
     stop: Sender<()>,
     commands: Sender<Value>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -118,7 +120,7 @@ struct NativeSession {
 #[pymethods]
 impl NativeSession {
     #[new]
-    #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info=""))]
+    #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info="", md_front=None, md_library=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         front: FrontAddresses,
@@ -131,6 +133,8 @@ impl NativeSession {
         production: bool,
         timeout: f64,
         user_product_info: &str,
+        md_front: Option<FrontAddresses>,
+        md_library: Option<String>,
     ) -> PyResult<Self> {
         for (value, cap) in [
             (&user, 12),
@@ -161,6 +165,18 @@ impl NativeSession {
             production,
             timeout: Duration::from_secs_f64(timeout),
         };
+        let (md, link) = match (md_front, md_library) {
+            (None, None) => (None, None),
+            (Some(front), Some(path)) => {
+                let (client, link) = md::link(&cfg, front.normalized()?, PathBuf::from(path));
+                (Some(client), Some(link))
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "md_front and md_library must be supplied together",
+                ))
+            }
+        };
         let (tx, events) = crossbeam_channel::unbounded();
         let (commands, command_rx) = crossbeam_channel::bounded(1024);
         let (stop, quit) = crossbeam_channel::bounded(1);
@@ -168,7 +184,7 @@ impl NativeSession {
             .name("tq-ctp2".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    gateway::run(cfg, &quit, &tx, &command_rx)
+                    gateway::run(cfg, &quit, &tx, &command_rx, link)
                 }));
                 match result {
                     Ok(Ok(())) => (),
@@ -183,6 +199,7 @@ impl NativeSession {
             .map_err(|_| PyRuntimeError::new_err("cannot start CTP worker"))?;
         Ok(NativeSession {
             events,
+            md,
             commands,
             stop,
             worker: Mutex::new(Some(worker)),
@@ -248,12 +265,40 @@ impl NativeSession {
             .try_send(json!({"aid":"refresh"}))
             .map_err(|_| PyRuntimeError::new_err("native command queue unavailable"))
     }
+    fn change_md(&self, rows: Vec<(String, u64)>, subscribe: bool) -> PyResult<()> {
+        self.md
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("MD disabled"))?
+            .change(rows, subscribe)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Non-consuming read of readiness, epoch and TD revaluation count.
+    fn md_progress(&self) -> Option<(bool, u64, u64)> {
+        self.md.as_ref().map(md::Client::progress)
+    }
+
+    fn drain_md(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.md.as_ref().map(|md| md.drain().to_string()))
+    }
+
     /// One Python reader. Blocking wait releases the GIL. None means the worker exited.
     fn recv(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.events.recv().ok().map(|v| v.to_string()))
+        py.detach(|| {
+            let Some(md) = &self.md else {
+                return self.events.recv().ok().map(|v| v.to_string());
+            };
+            crossbeam_channel::select! {
+                recv(self.events)->v=>v.ok().map(|v|md.resolve(v).to_string()),
+                recv(md.display_ready)->_=>Some(r#"{"kind":"md_dirty"}"#.to_owned()),
+            }
+        })
+    }
+    fn request_stop(&self) {
+        let _ = self.stop.try_send(());
     }
     fn close(&self, py: Python<'_>) {
-        let _ = self.stop.try_send(());
+        self.request_stop();
         py.detach(|| {
             if let Some(worker) = self.worker.lock().unwrap().take() {
                 let _ = worker.join();

@@ -4,11 +4,12 @@ import hashlib
 import json
 from datetime import date
 from itertools import count
+from types import MappingProxyType
 
 from tqsdk.tradeable.otg.tqaccount import TqAccount
 from tqsdk.tradeable.tradeable import Tradeable
 
-from .libraries import trader_library
+from .libraries import md_library, trader_library
 from .symbols import ctp_symbol
 from .snapshot import snapshot, mark_diff
 from .market import MarketBridge
@@ -33,15 +34,33 @@ class TqCtp2(TqAccount):
     """Native CTP account. Passing it to TqApi starts the worker after TqAuth validation.
 
     Pass a tcp://host:port string, comma-separated addresses, list or tuple
-    as front_url (the fourth TqCtp argument).
+    as front_url (the fourth TqCtp argument). Provide md_front_url to add
+    CTP depth subscriptions. The trader front and credentials remain required.
     """
 
-    def __init__(self, account_id, password, front_broker, front_url, app_id, auth_code,
-                 *, library_path=None, production_mode=True, timeout=45, user_product_info=""):
+    DEFAULT_CONFIG = MappingProxyType(dict(
+        library_path=None, md_front_url=None, md_library_path=None,
+        production_mode=True, timeout=45, user_product_info="",
+    ))
+
+    def __init__(self, account_id, password, front_broker, front_url, app_id, auth_code, **configs):
+        unknown = configs.keys() - self.DEFAULT_CONFIG.keys()
+        if unknown:
+            raise TypeError(f"unknown TqCtp2 options: {', '.join(sorted(unknown))}")
+        options = {**self.DEFAULT_CONFIG, **configs}
+        user_product_info = options["user_product_info"]
         if app_id is None or auth_code is None:
             raise TypeError("app_id and auth_code are required")
         from ._native import normalize_fronts
         fronts = tuple(normalize_fronts(front_url))
+        if options["md_front_url"] is not None:
+            options["md_front_url"] = tuple(normalize_fronts(options["md_front_url"]))
+        elif options["md_library_path"] is not None:
+            raise ValueError("md_library_path requires md_front_url")
+        if options["md_library_path"] is not None and not options["md_library_path"]:
+            raise ValueError("md_library_path must be a non-empty path")
+        self.config = MappingProxyType(options)
+        self._md_tokens = count(1)
         # Keep the account key used by existing single-front configurations.
         self._front = fronts[0] if len(fronts) == 1 else fronts
         self._config = (fronts, front_broker, account_id, password, app_id, auth_code)
@@ -50,9 +69,9 @@ class TqCtp2(TqAccount):
         if not user_product_info.partition("\0")[0].isascii():
             raise ValueError("user_product_info must be ASCII")
         self._user_product_info = user_product_info
-        self._library_path = library_path
-        self._production = production_mode
-        self._timeout = timeout
+        self._library_path = options["library_path"]
+        self._production = options["production_mode"]
+        self._timeout = options["timeout"]
         self._running = False
         self.native_status = {"phase": "configured", "ready": False, "generation": 0}
         super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=",".join(fronts))
@@ -76,6 +95,12 @@ class TqCtp2(TqAccount):
         return self._front_url
 
     @property
+    def md_front_url(self):
+        """Normalized MD addresses, or None when only TD is enabled."""
+        fronts = self.config["md_front_url"]
+        return ",".join(fronts) if fronts else None
+
+    @property
     def _account_name(self):
         return self._account_id
 
@@ -92,7 +117,9 @@ class TqCtp2(TqAccount):
     def _open(self):
         from ._native import NativeSession
         return NativeSession(*self._config, trader_library(self._library_path), self._production, self._timeout,
-                             user_product_info=self._user_product_info)
+                             user_product_info=self._user_product_info,
+                             md_front=self.config["md_front_url"],
+                             md_library=md_library(self.config["md_library_path"]) if self.md_front_url else None)
 
     async def _run(self, api, api_send_chan, api_recv_chan, md_send_chan, md_recv_chan):
         if self._running or getattr(api, "_backtest", None):
@@ -106,12 +133,17 @@ class TqCtp2(TqAccount):
         self._generation = 0
         self.native_status = {"phase":"starting","ready":False,"generation":0,
                               "refresh_errors":0, "last_refresh_error":None}
+        self._md_dirty = False
+        self._md_versions = {}
+        self._md_requested = set()
+        if self.md_front_url:
+            self.native_status["md"] = dict(phase="starting", ready=False, epoch=0, last_error=None)
         from .api_queries import bind_query_methods
         session = reader = bindings = None
         try:
             session = self._session = self._open()
-            self._market = MarketBridge(session)
-            bindings = bind_query_methods(api)
+            self._market = MarketBridge(session, timed=bool(self.md_front_url))
+            bindings = bind_query_methods(api, md=bool(self.md_front_url))
             async def read_events():
                 try:
                     while True:
@@ -146,12 +178,14 @@ class TqCtp2(TqAccount):
         finally:
             try:
                 if session is not None:
+                    # Wake blocking readers before scheduling the join on the same executor.
+                    session.request_stop()
                     await asyncio.to_thread(session.close)
                 if reader is not None:
                     await api._cancel_task(reader)
             finally:
                 if bindings is not None:
-                    bindings.release()
+                    bindings.release(md=bool(self.md_front_url))
                 for future in self._query_waiters.values():
                     if not future.done():
                         future.set_result({"error": "CTP session closed during query"})
@@ -159,13 +193,25 @@ class TqCtp2(TqAccount):
                 self._market = None
                 self._session=None
                 self._running=False
+                if self.md_front_url:
+                    self.native_status["md"].update(phase="closed", ready=False)
                 self.native_status["ready"]=False
                 if self.native_status["phase"]!="error":self.native_status["phase"]="closed"
+
+    async def _send_diff(self, api_recv_chan):
+        if self._md_dirty and self._pending_peek:
+            from .depth import drain_depth
+            self._md_dirty = False
+            drain_depth(self)
+        await super()._send_diff(api_recv_chan)
 
     async def _handle_req_data(self, pack):
         if "_ctp2_event" in pack:
             event=pack["_ctp2_event"]
             kind=event["kind"]
+            if kind == "md_dirty":
+                self._md_dirty = True
+                return
             if kind=="error":
                 self.native_status.update(phase="error",ready=False, last_error=event["reason"])
                 raise Ctp2Error(event["reason"])

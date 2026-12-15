@@ -120,6 +120,8 @@ class _Bindings:
     def __init__(self, api):
         self.api = api
         self.users = 0
+        self.md_users = 0
+        self.md_methods = {}
         self.installed = {}
         for func in (get_margin_rates, get_margin_rate_details, get_commission_rates,
                      get_order_commission_rates, get_position_details):
@@ -129,7 +131,26 @@ class _Bindings:
                 setattr(api, name, bound)
                 self.installed[name] = bound
 
-    def release(self):
+    def enable_md(self):
+        from .depth import sub_market_data, unsub_market_data
+        if not self.md_users:
+            names = (sub_market_data, unsub_market_data)
+            if any(hasattr(self.api, fn.__name__) for fn in names):
+                raise Ctp2Error("TqApi already has a market data method")
+            for fn in names:
+                bound = MethodType(fn, self.api)
+                setattr(self.api, fn.__name__, bound)
+                self.md_methods[fn.__name__] = bound
+        self.md_users += 1
+
+    def release(self, md=False):
+        if md:
+            self.md_users -= 1
+            if not self.md_users:
+                for name, bound in self.md_methods.items():
+                    if vars(self.api).get(name) is bound:
+                        delattr(self.api, name)
+                self.md_methods.clear()
         self.users -= 1
         if self.users == 0:
             for name, bound in self.installed.items():
@@ -139,10 +160,16 @@ class _Bindings:
                 del self.api._tqsdk_ctp2_query_bindings
 
 
-def bind_query_methods(api):
+def bind_query_methods(api, md=False):
     bindings = vars(api).get("_tqsdk_ctp2_query_bindings")
     if bindings is None:
         bindings = _Bindings(api)
         api._tqsdk_ctp2_query_bindings = bindings
     bindings.users += 1
+    if md:
+        try:
+            bindings.enable_md()
+        except Exception:
+            bindings.release()
+            raise
     return bindings

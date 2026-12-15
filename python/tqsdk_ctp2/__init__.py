@@ -2,6 +2,7 @@
 from .libraries import default_library
 from .symbols import ctp_symbol, md_symbol
 from .account import TqCtp2, Ctp2Error
+from .depth import Depth
 
-__all__ = ["TqCtp2", "Ctp2Error", "default_library", "ctp_symbol", "md_symbol"]
+__all__ = ["TqCtp2", "Depth", "Ctp2Error", "default_library", "ctp_symbol", "md_symbol"]
 

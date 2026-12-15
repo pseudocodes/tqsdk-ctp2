@@ -1,6 +1,22 @@
 """Select account quotes without holding up the shared TqSdk data stream."""
 import json
-from datetime import datetime
+import math
+from datetime import datetime, timedelta, timezone
+
+_CST = timezone(timedelta(hours=8))
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _timestamp_us(value):
+    try:
+        if not isinstance(value, str) or len(value) < 19:
+            return None
+        local = datetime.fromisoformat(value)
+        if local.tzinfo is None:
+            local = local.replace(tzinfo=_CST)
+        return (local - _EPOCH) // timedelta(microseconds=1)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _valid_time(stamp, day):
@@ -14,8 +30,10 @@ def _valid_time(stamp, day):
 
 
 class MarketBridge:
-    def __init__(self, session):
+    def __init__(self, session, *, timed=False):
         self.session = session
+        self.timed = timed
+        self._pending_time = {}
         self.tracked = set()
         self.metadata = {}
         self.invalid_time = set()
@@ -33,8 +51,26 @@ class MarketBridge:
 
     def _quote(self, symbol, fields):
         if fields is None:
+            self._pending_time.pop(symbol, None)
             self.invalid_time.discard(symbol)
             return {"reset": True}
+        if self.timed:
+            # Do not compare or replace prices here. A timestamp-only fragment
+            # can timestamp a following price, never the previous price.
+            if "datetime" in fields:
+                self._pending_time[symbol] = _timestamp_us(fields["datetime"])
+            delta = {}
+            if fields.get("ins_class"):
+                delta["ins_class"] = fields["ins_class"]
+            for key in ("volume_multiple", "pre_settlement", "last_price"):
+                value = fields.get(key)
+                if type(value) in (int, float) and math.isfinite(value):
+                    delta[key] = value
+            if "last_price" in fields:
+                stamp = self._pending_time.pop(symbol, None)
+                if stamp is not None:
+                    delta["timestamp_us"] = stamp
+            return delta
         stamp = fields.get("datetime")
         if stamp:
             if _valid_time(stamp, self.day):
@@ -70,6 +106,7 @@ class MarketBridge:
             for notice in (diff.get("notify") or {}).values():
                 if notice and notice.get("conn_id") == "md" and notice.get("code") in (2019112902, 2019112911):
                     self.invalid_time.clear()
+                    self._pending_time.clear()
                     updates = {sym: {"reset": True} for sym in self.tracked}
             for symbol, fields in (diff.get("quotes") or {}).items():
                 if symbol not in self.tracked:
@@ -79,4 +116,8 @@ class MarketBridge:
                     updates[symbol] = delta
                 elif delta:
                     updates.setdefault(symbol, {}).update(delta)
+            if self.timed and updates:
+                # Preserve multiple out-of-order candidates in a single rtn_data.
+                self._send(updates)
+                updates = {}
         self._send(updates)
