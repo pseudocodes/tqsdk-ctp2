@@ -1,4 +1,5 @@
 //! Per-account MdApi worker. It neither calls Python nor borrows the TD book.
+use crate::flow::FlowDir;
 use crate::valuation::market_time::{Source, Tick};
 use crate::valuation::Valuation;
 use crate::Config;
@@ -210,6 +211,7 @@ impl Client {
 struct Settings {
     fronts: Vec<String>,
     library: PathBuf,
+    flow_path: Option<PathBuf>,
     production: bool,
     broker: String,
     user: String,
@@ -240,6 +242,7 @@ pub(crate) fn link(c: &Config, fronts: Vec<String>, library: PathBuf) -> (Client
     let cfg = Settings {
         fronts,
         library,
+        flow_path: c.flow_path.clone(),
         production: c.production,
         broker: c.broker.clone(),
         user: c.user.clone(),
@@ -692,7 +695,10 @@ fn run(
     let mut retries = 0;
     loop {
         let before = bus.inner.lock().unwrap().received;
-        let result = connect(&cfg, bus, &commands, &quit, day);
+        let result = {
+            let flow = FlowDir::md(cfg.flow_path.as_deref())?;
+            connect(&cfg, bus, &commands, &quit, day, &flow)
+        };
         if bus.inner.lock().unwrap().received != before {
             retries = 0;
         }
@@ -716,25 +722,16 @@ fn connect(
     commands: &Receiver<()>,
     quit: &Receiver<()>,
     day: u32,
+    flow: &FlowDir,
 ) -> Result<(), String> {
     bus.status("connecting", None);
-    let flow = tempfile::Builder::new()
-        .prefix("tqctp2-md-")
-        .tempdir()
-        .map_err(|_| "cannot create MD flow directory")?;
     let (events, rx) = bounded(8192);
     let overflow = Arc::new(AtomicBool::new(false));
     let mut spi = Box::new(Spi {
         events,
         overflow: overflow.clone(),
     });
-    let api = MdApi::create_api(
-        &cfg.library,
-        format!("{}/", flow.path().display()),
-        false,
-        false,
-        cfg.production,
-    );
+    let api = MdApi::create_api(&cfg.library, &flow.path, false, false, cfg.production);
     if api.api_ptr.is_null() {
         return Err("MD creation returned null".into());
     }
@@ -852,6 +849,7 @@ mod tests {
             code: String::new(),
             user_product_info: Default::default(),
             library: PathBuf::new(),
+            flow_path: None,
             production: true,
             timeout: Duration::from_secs(2),
         };

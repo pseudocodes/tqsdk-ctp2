@@ -2,8 +2,10 @@
 import asyncio
 import hashlib
 import json
+import os
 from datetime import date
 from itertools import count
+from pathlib import Path
 from types import MappingProxyType
 
 from tqsdk.tradeable.otg.tqaccount import TqAccount
@@ -36,10 +38,12 @@ class TqCtp2(TqAccount):
     Pass a tcp://host:port string, comma-separated addresses, list or tuple
     as front_url (the fourth TqCtp argument). Provide md_front_url to add
     CTP depth subscriptions. The trader front and credentials remain required.
+    Set flow_path to keep CTP files in td/ and md/ under a per-account
+    directory. By default, each API uses a private temporary directory.
     """
 
     DEFAULT_CONFIG = MappingProxyType(dict(
-        library_path=None, md_front_url=None, md_library_path=None,
+        library_path=None, md_front_url=None, md_library_path=None, flow_path=None,
         production_mode=True, timeout=45, user_product_info="",
     ))
 
@@ -59,6 +63,13 @@ class TqCtp2(TqAccount):
             raise ValueError("md_library_path requires md_front_url")
         if options["md_library_path"] is not None and not options["md_library_path"]:
             raise ValueError("md_library_path must be a non-empty path")
+        if options["flow_path"] is not None:
+            root = os.fspath(options["flow_path"])
+            if not isinstance(root, str):
+                raise TypeError("flow_path must be a string or text path")
+            if not root or "\0" in root:
+                raise ValueError("flow_path must be a non-empty path without null bytes")
+            options["flow_path"] = str(Path(root).expanduser().resolve())
         self.config = MappingProxyType(options)
         self._md_tokens = count(1)
         # Keep the account key used by existing single-front configurations.
@@ -68,10 +79,6 @@ class TqCtp2(TqAccount):
             raise TypeError("user_product_info must be a string")
         if not user_product_info.partition("\0")[0].isascii():
             raise ValueError("user_product_info must be ASCII")
-        self._user_product_info = user_product_info
-        self._library_path = options["library_path"]
-        self._production = options["production_mode"]
-        self._timeout = options["timeout"]
         self._running = False
         self.native_status = {"phase": "configured", "ready": False, "generation": 0}
         super().__init__(front_broker, account_id, password, front_broker=front_broker, front_url=",".join(fronts))
@@ -116,10 +123,13 @@ class TqCtp2(TqAccount):
 
     def _open(self):
         from ._native import NativeSession
-        return NativeSession(*self._config, trader_library(self._library_path), self._production, self._timeout,
-                             user_product_info=self._user_product_info,
-                             md_front=self.config["md_front_url"],
-                             md_library=md_library(self.config["md_library_path"]) if self.md_front_url else None)
+        cfg = self.config
+        return NativeSession(
+            *self._config, trader_library(cfg["library_path"]), cfg["production_mode"], cfg["timeout"],
+            user_product_info=cfg["user_product_info"], flow_path=cfg["flow_path"],
+            md_front=cfg["md_front_url"],
+            md_library=md_library(cfg["md_library_path"]) if cfg["md_front_url"] else None,
+        )
 
     async def _run(self, api, api_send_chan, api_recv_chan, md_send_chan, md_recv_chan):
         if self._running or getattr(api, "_backtest", None):

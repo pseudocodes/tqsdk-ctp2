@@ -1,4 +1,5 @@
 mod book;
+mod flow;
 mod gateway;
 mod margin;
 mod md;
@@ -30,6 +31,7 @@ pub struct Config {
     pub code: String,
     pub user_product_info: TThostFtdcProductInfoType,
     pub library: PathBuf,
+    pub flow_path: Option<PathBuf>,
     pub production: bool,
     pub timeout: Duration,
 }
@@ -120,7 +122,7 @@ struct NativeSession {
 #[pymethods]
 impl NativeSession {
     #[new]
-    #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info="", md_front=None, md_library=None))]
+    #[pyo3(signature = (front, broker, user, password, app, code, library, production, timeout, *, user_product_info="", md_front=None, md_library=None, flow_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         front: FrontAddresses,
@@ -135,6 +137,7 @@ impl NativeSession {
         user_product_info: &str,
         md_front: Option<FrontAddresses>,
         md_library: Option<String>,
+        flow_path: Option<PathBuf>,
     ) -> PyResult<Self> {
         for (value, cap) in [
             (&user, 12),
@@ -153,6 +156,14 @@ impl NativeSession {
         if !(1.0..=55.0).contains(&timeout) {
             return Err(PyValueError::new_err("invalid CTP initialization timeout"));
         }
+        if let Some(path) = &flow_path {
+            if !path
+                .to_str()
+                .is_some_and(|s| !s.is_empty() && !s.contains('\0'))
+            {
+                return Err(PyValueError::new_err("invalid CTP flow_path"));
+            }
+        }
         let cfg = Config {
             fronts,
             broker,
@@ -162,6 +173,7 @@ impl NativeSession {
             code,
             user_product_info: product_info(user_product_info).map_err(PyValueError::new_err)?,
             library: PathBuf::from(library),
+            flow_path,
             production,
             timeout: Duration::from_secs_f64(timeout),
         };

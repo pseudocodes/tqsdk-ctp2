@@ -102,6 +102,29 @@ def test_string_fronts():
         TqCtp2(**args, front_url=f"{first}, ,{second}")
 
 
+def test_flow_config_is_optional_and_resolved_once(tmp_path, monkeypatch):
+    from tqsdk_ctp2 import TqCtp2, _native
+
+    args = ("offline", "example", "9999", "tcp://offline:1", "app", "code")
+    monkeypatch.chdir(tmp_path)
+    default = TqCtp2(*args)
+    assert default.config["flow_path"] is None
+    for invalid in ("", "bad\0path"):
+        with pytest.raises(ValueError, match="flow_path"):
+            TqCtp2(*args, flow_path=invalid)
+    account = TqCtp2(*args, flow_path="flows", production_mode=False, timeout=9,
+                     user_product_info="abc", md_front_url="tcp://md:1")
+    assert account._account_key == default._account_key
+    assert not (tmp_path / "flows").exists()
+    monkeypatch.chdir(tmp_path.parent)
+    monkeypatch.setattr(_native, "NativeSession", lambda *args, **kwargs: (args, kwargs))
+    positional, options = account._open()
+    assert positional[-2:] == (False, 9)
+    assert options["user_product_info"] == "abc"
+    assert options["flow_path"] == str(tmp_path.resolve() / "flows")
+    assert options["md_front"] == ("tcp://md:1",)
+
+
 @pytest.mark.parametrize("bad", [None, [], "", ["tcp://one:1", ""], ["tcp://one:1", 42],
                                   "http://one:1", "tcp://one", "tcp://:8", "tcp://one:99999",
                                   "tcp://one:1,", ",tcp://two:2", "tcp://one:1,,tcp://two:2",

@@ -269,6 +269,7 @@ def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1
         methods.append(decl+" override {"+body+"}")
     source = out/"trader.cpp"
     source.write_text('#include "ThostFtdcTraderApi.h"\n#include <cstdlib>\n#include <cstring>\n#include <limits>\n#include <chrono>\n'
+                      +'#include <string>\nstatic std::string flow;\nextern "C" const char *td_flow_path() { return flow.c_str(); }\n'
                       +'class Fixture final:public CThostFtdcTraderApi {public:CThostFtdcTraderSpi* spi=nullptr; int registered_fronts=0; bool logged_in=false,settlement_confirmed=false,order_fee_retried=false,commission_retried=false,rate_retried=false,placed=false,filled=false,cancel_attempted=false,statement_error_sent=false,statement_done=false; CThostFtdcOrderField mine{};\n'
                       +"""int roundtrip=0; CThostFtdcTradeField executions[2]{},partial{};
                           bool queried_orders=false, queried_trades=false;
@@ -285,7 +286,7 @@ def build(out, *, forbid_trade_requests=False, expected_fronts=("tcp://offline:1
                           }
                       """
                       +'\n'.join(methods)+'\n};\n'
-                      +'CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*,bool){return new Fixture();}\n')
+                      +'CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char *path,bool){flow=path; return new Fixture();}\n')
     library=out/("fixture.dylib" if mac else "fixture.so")
     cmd=[os.getenv("CXX","c++"),"-std=c++17","-I",str(header.parent),str(source),"-o",str(library)]
     cmd += ["-dynamiclib","-arch",platform.machine()] if mac else ["-shared","-fPIC"]

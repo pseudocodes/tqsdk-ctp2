@@ -30,12 +30,15 @@ def offline_account_api(tmp_path, monkeypatch, request):
     query_only = getattr(request, "param", False)
     md = None
     options = {}
-    if query_only in ("md", "md-deny", "md-missing", "md-first", "md-last"):
+    if query_only in ("md", "md-deny", "md-missing", "md-first", "md-last", "md-bad-flow"):
         options["md_front_url"] = ("tcp://deny:1" if query_only == "md-deny"
                                    else "tcp://md:1, tcp://md:1, tcp://backup:2")
         if query_only != "md-missing":
             md = build_md(tmp_path)
         options["md_library_path"] = md._name if md else str(tmp_path / "missing.so")
+        if query_only == "md-bad-flow":
+            options["flow_path"] = tmp_path
+            (tmp_path / "md").touch()  # A file cannot be used as the MD directory.
     if query_only:
         fronts = ["tcp://offline:1", "tcp://backup:2", "tcp://backup:3"]
         lib = build(tmp_path, forbid_trade_requests=True, expected_fronts=fronts)

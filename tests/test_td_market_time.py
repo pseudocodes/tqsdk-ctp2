@@ -1,7 +1,12 @@
 """Real native MD and TD workers, offline C++ APIs and a real TqApi diff loop."""
+import ctypes
 import json
 import math
+import os
+import sys
 import time
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +16,7 @@ from tqsdk_ctp2 import Ctp2Error, Depth, TqCtp2
 from tqsdk_ctp2.market import MarketBridge
 
 from test_bootstrap import offline_account_api
+from vendor_fixture import build, build_md
 
 SYMBOL = "DCE.m2705"
 OTHER = "DCE.a2705"
@@ -20,6 +26,56 @@ def until(api, condition, timeout=5):
     deadline = time.time() + timeout
     while not condition():
         assert time.time() < deadline and api.wait_update(deadline=deadline)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the C++ mock uses the Unix toolchain")
+def test_flow_directories_at_vendor_boundary(tmp_path):
+    td = ctypes.CDLL(str(build(tmp_path, forbid_trade_requests=True)))
+    md = build_md(tmp_path)
+    td.td_flow_path.restype = md.md_flow_path.restype = ctypes.c_char_p
+    args = ("offline", "example", "9999", "tcp://offline:1", "app", "code")
+    common = dict(library_path=td._name, user_product_info="0123456789", timeout=5)
+    market = dict(md_front_url="tcp://md:1,tcp://backup:2", md_library_path=md._name)
+    root = tmp_path.resolve() / "账户 flows" / "session"
+
+    def paths(session, epoch):
+        deadline = time.monotonic() + 5
+        while session.md_progress()[:2] != (True, epoch):
+            assert time.monotonic() < deadline, session.drain_md()
+            time.sleep(0.01)
+        raw = [os.fsdecode(td.td_flow_path()), os.fsdecode(md.md_flow_path())]
+        assert all(p.endswith(os.sep) and Path(p).is_dir() for p in raw)
+        return tuple(map(Path, raw))
+
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    with closing(TqCtp2(*args, **common, flow_path=blocked)._open()) as session:
+        event = json.loads(session.recv())
+        assert event["kind"] == "error" and "td flow directory" in event["reason"]
+
+    with closing(TqCtp2(*args, **common, flow_path=root)._open()) as session:
+        while (event := json.loads(session.recv()))["kind"] != "snapshot":
+            assert event["kind"] != "error", event
+        assert os.fsdecode(td.td_flow_path()) == str(root / "td") + os.sep
+        assert not (root / "md").exists()
+    marker = root / "td" / "keep.con"
+    marker.write_bytes(b"td")
+
+    with closing(TqCtp2(*args, **common, **market, flow_path=root)._open()) as session:
+        assert paths(session, 1) == (root / "td", root / "md")
+        (root / "md" / "keep.con").write_bytes(b"md")
+        md.md_disconnect()
+        assert paths(session, 2) == (root / "td", root / "md")
+    assert marker.read_bytes() == b"td"
+    assert (root / "md" / "keep.con").read_bytes() == b"md"
+
+    with closing(TqCtp2(*args, **common, **market)._open()) as session:
+        td_tmp, md_tmp = paths(session, 1)
+        assert td_tmp != md_tmp
+        md.md_disconnect()
+        td_again, md_again = paths(session, 2)
+        assert td_again == td_tmp and md_again != md_tmp and not md_tmp.exists()
+    assert not td_tmp.exists() and not md_again.exists()
 
 
 def test_quote_precision_and_no_python_price_selection():
@@ -148,10 +204,10 @@ def test_reconnect_and_source_reset(offline_account_api):
     assert acct.native_status["valuation_ready"] and pos.last_price == 101
 
 
-@pytest.mark.parametrize("offline_account_api", ["md-deny", "md-missing"], indirect=True)
+@pytest.mark.parametrize("offline_account_api", ["md-deny", "md-missing", "md-bad-flow"], indirect=True)
 def test_md_failure_keeps_td_usable(offline_account_api):
     api, acct, _ = offline_account_api
-    with pytest.raises(Ctp2Error, match="ErrorID=3|library not found"):
+    with pytest.raises(Ctp2Error, match="ErrorID=3|library not found|md flow directory"):
         api.sub_market_data(SYMBOL, timeout=3)
     assert acct.native_status["ready"]
     assert api.get_margin_rates(SYMBOL) == [0.10125, 0.15678]

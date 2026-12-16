@@ -32,6 +32,7 @@ def main():
             os.environ["SIMNOW_USER_0"], os.environ["SIMNOW_PASS_0"], "9999",
             "tcp://182.254.243.31:30001", "simnow_client_test", "0000000000000000",
             md_front_url="tcp://182.254.243.31:30011", timeout=30,
+            flow_path="./flow",
         )
         auth = TqAuth(os.environ["TQ_AUTH_USER"], os.environ["TQ_AUTH_PASS"])
         with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:

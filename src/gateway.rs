@@ -1,4 +1,5 @@
 use crate::{
+    flow::FlowDir,
     query_rows::RowKind,
     state::{self, Driver, Phase, SpiEvent},
     Config,
@@ -534,12 +535,7 @@ pub fn run(
     if !Path::new(&c.library).is_file() {
         return Err("CTP trader library not found; set TQCTP2_TRADER_LIBRARY".into());
     }
-    // Fresh private flow per session. QUICK + full queries; never infer historical fills from QUICK.
-    let flow = tempfile::Builder::new()
-        .prefix("tqctp2-flow-")
-        .tempdir()
-        .map_err(|_| "cannot create CTP flow directory")?;
-    let flow_name = format!("{}/", flow.path().display());
+    let flow = FlowDir::td(c.flow_path.as_deref())?;
     let (tx, rx) = crossbeam_channel::unbounded();
     // Drop order matters: API unregisters/releases the C++ SPI trampoline before the owning Box.
     let mut spi = Box::new(Spi {
@@ -547,7 +543,7 @@ pub fn run(
         broker: c.broker.clone(),
         investor: c.user.clone(),
     });
-    let api = TraderApi::create_api(&c.library, &flow_name, c.production);
+    let api = TraderApi::create_api(&c.library, &flow.path, c.production);
     if api.api_ptr.is_null() {
         return Err("CTP trader creation returned null".into());
     }

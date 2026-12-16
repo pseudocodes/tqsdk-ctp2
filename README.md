@@ -4,11 +4,11 @@
 
 **从 `tqsdk_ctp2` 导入 `TqCtp2`，从 `tqsdk` 导入 `TqApi` 和 `TqAuth`。** 每个账户由独立的 Rust 工作线程调用 CTP TraderApi 处理登录、交易回报和柜台查询。默认使用天勤 Quote 估值，可选接入 [CTP 深度行情](#ctp-深度行情)。无需改动 tqsdk-python 源码。
 
-[安装](#安装) · [快速开始](#快速开始) · [升级到 0.2.1](#升级到-021) · [账户参数](#账户参数) · [CTP 深度行情](#ctp-深度行情) · [持仓与权益](#持仓与权益) · [交易与通知](#交易与通知) · [柜台查询](#柜台查询) · [刷新与流控](#刷新与流控) · [排查问题](#排查问题) · [构建与验证](#构建与验证)
+[安装](#安装) · [快速开始](#快速开始) · [升级到 0.2.2](#升级到-022) · [账户参数](#账户参数) · [CTP 深度行情](#ctp-深度行情) · [持仓与权益](#持仓与权益) · [交易与通知](#交易与通知) · [柜台查询](#柜台查询) · [刷新与流控](#刷新与流控) · [排查问题](#排查问题) · [构建与验证](#构建与验证)
 
 ## 安装
 
-当前仓库版本为 **0.2.1**，依赖 `tqsdk==3.10.6`，使用 `ctp2rs 0.1.12-alpha.1` 和 CTP 6.7.13。建议在独立的 Python 虚拟环境中安装。
+当前仓库版本为 **0.2.2**，依赖 `tqsdk==3.10.6`，使用 `ctp2rs 0.1.12-alpha.1` 和 CTP 6.7.13。建议在独立的 Python 虚拟环境中安装。
 
 从 PyPI 安装已发布版本，并检查实际安装的版本号。
 
@@ -17,7 +17,7 @@ python -m pip install --upgrade tqsdk-ctp2
 python -c "from importlib.metadata import version; print(version('tqsdk-ctp2'), version('tqsdk'))"
 ```
 
-如果包索引尚未提供 0.2.1，可以在本仓库根目录执行 `python -m pip install .`。从源码安装需要 Rust 工具链，详见[构建与验证](#构建与验证)。
+如果包索引尚未提供 0.2.2，可以在本仓库根目录执行 `python -m pip install .`。从源码安装需要 Rust 工具链，详见[构建与验证](#构建与验证)。
 
 | 平台 | 标准 CPython 3.10–3.14 | 随包 CTP 运行库 |
 | --- | --- | --- |
@@ -84,7 +84,9 @@ with TqApi(account=acct, auth=auth, debug=False, disable_print=True) as api:
 
 上述地址和合约均为示例。请按使用环境确认前置可用性和合约挂牌情况。标准环境与 7×24 环境应分别配置。
 
-## 升级到 0.2.1
+## 升级到 0.2.2
+
+从 0.2.1 升级时，默认仍使用临时目录。如需保留 CTP 流文件，请为每个账户设置独立的 [`flow_path`](#账户参数)。
 
 从 0.2.0 升级时，原有账户配置无需修改，默认继续使用天勤 `Quote` 估值。如需同时使用 [CTP 深度行情](#ctp-深度行情)，请保留交易前置 `front_url`，另设行情前置 `md_front_url`，再通过 `api.sub_market_data()` 订阅合约。
 
@@ -116,11 +118,14 @@ TqCtp2(
 | `library_path` | 自备的兼容 TraderApi 动态库路径。优先级依次为显式参数、环境变量 `TQCTP2_TRADER_LIBRARY`、随包交易库 |
 | `md_front_url` | 可选行情前置。格式与 `front_url` 相同，默认 `None`。只配置行情前置无法启动账户 |
 | `md_library_path` | 可选兼容 MdApi 库。优先级为显式路径、环境变量 `TQCTP2_MD_LIBRARY`、随包行情库。仅在启用 MD 时使用 |
+| `flow_path` | 可选的 CTP 流文件根目录，接受字符串或 `Path`。默认 `None`，TD 和 MD 各用独立临时目录，释放对应 API 时清理 |
 | `production_mode` | 传给厂商 TraderApi 和 MdApi 创建函数的模式参数，默认 `True`。连接哪套柜台取决于前置和账号 |
 | `timeout` | 初始化总超时，单位秒，允许 1–55，默认 45。也影响主动查询的等待预算 |
 | `user_product_info` | 可选 ASCII 产品标识，认证和登录请求均填写。取第一个空字符前的内容，最多 10 字节 |
 
 账号、密码、BrokerID、AppID 和 AuthCode 都必须为非空 ASCII 字符串且不含空字符。程序在加载交易会话前校验长度。
+
+例如，设置 `flow_path="./flows/account_a"` 后，TD 启动时创建 `flows/account_a/td/`，启用 MD 时再创建 `flows/account_a/md/`。MD 重连复用原目录，关闭会话后两边的文件均保留。相对路径按创建账户时的工作目录解析，实际根目录可从 `acct.config["flow_path"]` 读取。请为同时运行的账户或进程分别指定根目录，避免共用流文件。
 
 ### 多个前置
 
@@ -193,7 +198,7 @@ with TqApi(account=acct, auth=auth) as api:
 
 原始行情直接返回。Rust 每 500 毫秒检查一次变价，重算涉及的持仓并汇总人民币账户。因此 Quote 与对应估值可能出现在不同的 `wait_update()` 中。行情中断或必要参数缺失时，先看 `valuation_ready` 和 `missing_quotes`。
 
-| 字段 | 0.2.1 的计算口径 |
+| 字段 | 0.2.2 的计算口径 |
 | --- | --- |
 | `pos_long_today/his`、`pos_short_today/his` | 投机多空实时今昨仓。对应的 `volume_*` 今昨手数使用同一份实时记录 |
 | `pos_long`、`pos_short`、`pos` | TqSdk 根据上述今昨手数派生。净仓为零仍可能有多空两侧持仓 |
@@ -367,7 +372,7 @@ print("仍待核对", status["pending_trade_costs"])
 python -m pip install "maturin>=1.16,<2" "tqsdk==3.10.6" pytest
 python scripts/build_wheel.py -i python
 python scripts/verify_wheels.py
-python -m pip install --force-reinstall --no-index --no-deps --find-links dist "tqsdk-ctp2==0.2.1"
+python -m pip install --force-reinstall --no-index --no-deps --find-links dist "tqsdk-ctp2==0.2.2"
 python scripts/check_wheel.py
 cargo test --locked --lib
 python -m pytest -q tests

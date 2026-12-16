@@ -153,6 +153,7 @@ mod tests {
             password: String::new(),
             user_product_info: Default::default(),
             library: Default::default(),
+            flow_path: None,
             production: true,
             timeout: std::time::Duration::ZERO,
         };

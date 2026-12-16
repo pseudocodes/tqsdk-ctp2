@@ -5,8 +5,11 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <string>
 
 static std::mutex lock;
+static std::string flow;
+extern "C" const char *md_flow_path() { return flow.c_str(); }
 static CThostFtdcMdSpi *sink;
 static int counts[5];  // login, subscribed IDs, unsubscribed IDs, releases, subscribe calls
 
@@ -122,5 +125,6 @@ public:
 };
 CThostFtdcMdApi *CThostFtdcMdApi::CreateFtdcMdApi(const char *path, bool udp, bool multicast, bool production) {
     assert(path && *path && !udp && !multicast && production);
+    flow = path;
     return new Fixture;
 }
