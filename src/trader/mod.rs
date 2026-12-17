@@ -1,6 +1,18 @@
 //! Single writer for the initial account cut. Native callbacks never publish partial rows.
-use crate::pacing::QueryPacer;
+mod book;
+mod gateway;
+mod orders;
+mod queries;
+mod valuation;
+
+#[cfg(test)]
+mod tests;
+
+use crate::market;
 use crossbeam_channel::{Receiver, Sender};
+pub(crate) use gateway::run;
+pub(crate) use queries::{valid_contract, RowKind};
+use queries::{MarginQuery, QueryPacer, RowQuery};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -55,9 +67,9 @@ impl Phase {
     }
 }
 pub enum SpiEvent {
-    Statement(i32, bool, i32, Option<crate::queries::Part>),
-    Margin(i32, bool, i32, Option<crate::margin::MarginRow>),
-    Records(crate::query_rows::RowKind, i32, bool, i32, Option<Value>),
+    Statement(i32, bool, i32, Option<queries::Part>),
+    Margin(i32, bool, i32, Option<queries::MarginRow>),
+    Records(RowKind, i32, bool, i32, Option<Value>),
     Connected,
     Disconnected(i32),
     Order(Value),
@@ -67,18 +79,12 @@ pub enum SpiEvent {
     Error(i32, i32),
 }
 pub trait Driver {
-    fn md(&self) -> Option<&crate::md::Link> {
+    fn market(&self) -> Option<&market::Link> {
         None
     }
     fn request(&self, phase: Phase, id: i32) -> i32;
     fn margin(&self, exchange: &str, instrument: &str, id: i32) -> i32;
-    fn records(
-        &self,
-        kind: crate::query_rows::RowKind,
-        exchange: &str,
-        instrument: &str,
-        id: i32,
-    ) -> i32;
+    fn records(&self, kind: RowKind, exchange: &str, instrument: &str, id: i32) -> i32;
     fn statement(&self, date: u32, id: i32) -> i32;
     fn place(&self, p: &Value, reference: &str, id: i32) -> Result<i32, String>;
     fn cancel(&self, o: &Value, id: i32) -> Result<i32, String>;
@@ -110,9 +116,9 @@ fn bootstrap<D: Driver>(
     out: &Sender<Value>,
     timeout: Duration,
     gap: Duration,
-) -> Result<Option<(crate::book::Book, i32, QueryPacer)>, String> {
+) -> Result<Option<(book::Book, i32, QueryPacer)>, String> {
     use Phase::*;
-    let mut book = crate::book::Book::default();
+    let mut book = book::Book::default();
     let mut phase = Connect;
     let mut id = 0i32;
     let mut pace = QueryPacer::new(gap);
@@ -176,7 +182,7 @@ fn bootstrap<D: Driver>(
                 }
                 SpiEvent::Order(_) => dirty |= phase.query(),
                 SpiEvent::Trade(t) => {
-                    seen.insert(crate::book::trade_key("", &t));
+                    seen.insert(book::trade_key("", &t));
                     dirty |= phase.query();
                 }
                 SpiEvent::Error(n, code) if accepted && n == id && code != 0 => {
@@ -197,8 +203,7 @@ fn bootstrap<D: Driver>(
                     if let Some(v) = row {
                         match p {
                             TradingParams => {
-                                book.valuation.algorithm =
-                                    crate::book::s(&v, "algorithm").chars().next()
+                                book.valuation.algorithm = book::s(&v, "algorithm").chars().next()
                             }
                             Login => book.login(&v)?,
                             _ => rows.add(p, v),
@@ -221,11 +226,9 @@ fn bootstrap<D: Driver>(
                 TradingParams
             }
             Trades => {
-                let covered = seen.iter().all(|k| {
-                    rows.trades
-                        .iter()
-                        .any(|t| crate::book::trade_key("", t) == *k)
-                });
+                let covered = seen
+                    .iter()
+                    .all(|k| rows.trades.iter().any(|t| book::trade_key("", t) == *k));
                 if !dirty && covered && turnover_consistent(&rows.positions, &rows.trades, false) {
                     book.initialize(rows)?;
                     return Ok(Some((book, id, pace)));
@@ -239,7 +242,7 @@ fn bootstrap<D: Driver>(
     }
 }
 
-fn runtime_snapshot(book: &mut crate::book::Book, queries: &crate::queries::Queries) -> Value {
+fn runtime_snapshot(book: &mut book::Book, queries: &queries::Queries) -> Value {
     let mut snapshot = book.publish();
     snapshot["query_stats"] = queries.stats();
     snapshot
@@ -254,7 +257,7 @@ pub fn drive<D: Driver>(
     timeout: Duration,
     gap: Duration,
 ) -> Result<(), String> {
-    use crate::queries::{Queries, Refresh};
+    use queries::{Queries, Refresh};
     let Some((mut book, mut id, mut pace)) = bootstrap(d, incoming, stop, out, timeout, gap)?
     else {
         return Ok(());
@@ -264,13 +267,13 @@ pub fn drive<D: Driver>(
     if out.send(runtime_snapshot(&mut book, &reads)).is_err() {
         return Ok(());
     }
-    let md = d.md();
-    let _worker = md.and_then(|link| {
+    let market = d.market();
+    let _worker = market.and_then(|link| {
         book.valuation.enable_timed_prices(&book.day);
         link.start(book.day.parse().expect("validated TD day"))
     });
     let disabled = crossbeam_channel::never();
-    let prices = md.map_or(&disabled, |link| &link.prices_ready);
+    let prices = market.map_or(&disabled, |link| &link.prices_ready);
     let mut next_mark = Instant::now() + MARK_INTERVAL;
     loop {
         if stop.try_recv().is_ok() {
@@ -279,7 +282,7 @@ pub fn drive<D: Driver>(
         let now = Instant::now();
         if now >= next_mark {
             if let Some(marks) = book.valuation.refresh_quotes() {
-                if let Some(link) = md {
+                if let Some(link) = market {
                     link.send_mark(out, book.generation(), marks)?;
                 } else if out.send(json!({"kind":"mark","marks":marks})).is_err() {
                     return Ok(());
@@ -295,7 +298,9 @@ pub fn drive<D: Driver>(
         let ev = crossbeam_channel::select! {
             recv(stop)->_=>return Ok(()),
             recv(prices)->_=>{
-                if let Some(link)=md {link.feed(&mut book.valuation);}
+                if let Some(link) = market {
+                    book.valuation.feed_market(link);
+                }
                 continue;
             },
             recv(commands)->v=>{
@@ -305,7 +310,7 @@ pub fn drive<D: Driver>(
                     continue;
                 }
                 if p["aid"]=="qry_rows" {
-                    use crate::{book::s,query_rows::{RowKind,RowQuery}};
+                    use self::book::s;
                     let kind=RowKind::parse(s(&p,"query")).ok_or("unknown row query")?;
                     let query=RowQuery::new(p["token"].as_u64().ok_or("missing query token")?,kind,
                         s(&p,"exchange"),s(&p,"instrument"),s(&p,"product"));
@@ -313,9 +318,9 @@ pub fn drive<D: Driver>(
                     continue;
                 }
                 if p["aid"]=="qry_margin_rate" {
-                    let query=crate::margin::MarginQuery::new(
+                    let query=MarginQuery::new(
                         p["token"].as_u64().ok_or("missing margin request token")?,
-                        crate::book::s(&p,"exchange"),crate::book::s(&p,"instrument"));
+                        book::s(&p,"exchange"),book::s(&p,"instrument"));
                     reads.margin(query,Instant::now(),timeout);
                     continue;
                 }
@@ -410,7 +415,7 @@ pub(crate) fn turnover_consistent<'a>(
     trades: impl IntoIterator<Item = &'a Value>,
     initialized: bool,
 ) -> bool {
-    use crate::book::{key, n, s, trade_key};
+    use book::{key, n, s, trade_key};
     use std::collections::{BTreeMap, HashSet};
     let mut expected = BTreeMap::new();
     let mut actual = BTreeMap::new();
@@ -457,12 +462,12 @@ pub(crate) fn turnover_consistent<'a>(
 
 fn dispatch_command<D: Driver>(
     counter: &mut i32,
-    book: &mut crate::book::Book,
+    book: &mut book::Book,
     d: &D,
     p: Value,
     out: &Sender<Value>,
 ) -> Result<(), String> {
-    use crate::book::s;
+    use book::s;
     *counter = counter
         .checked_add(1)
         .ok_or("command request id exhausted")?;
@@ -478,7 +483,7 @@ fn dispatch_command<D: Driver>(
             notice("unknown order id");
             return Ok(());
         };
-        if crate::book::terminal(o) || !book.cancel_pending.insert(client.clone()) {
+        if book::terminal(o) || !book.cancel_pending.insert(client.clone()) {
             return Ok(());
         }
         d.cancel(o, id)
@@ -495,7 +500,7 @@ fn dispatch_command<D: Driver>(
         let instrument = s(&p, "instrument_id");
         let blocked = |ins: &str| book.blocked.contains(&format!("{exchange}.{ins}"));
         if blocked(instrument)
-            || crate::orders::legs(instrument).is_some_and(|(a, b)| blocked(a) || blocked(b))
+            || orders::legs(instrument).is_some_and(|(a, b)| blocked(a) || blocked(b))
         {
             Err("unresolved broker position discrepancy; insert disabled for this symbol".into())
         } else {
@@ -512,11 +517,3 @@ fn dispatch_command<D: Driver>(
     let _ = out.send(book.publish());
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "state_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "schedule_tests.rs"]
-mod schedule_tests;

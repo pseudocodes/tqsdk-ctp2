@@ -1,5 +1,6 @@
 //! Validate a TqSdk future/option/spread order and construct the CTP 6.7.13 wire fields.
-use crate::{book::s, Config};
+use super::book::s;
+use crate::common::Config;
 use ctp2rs::{ffi::SetString, v1alpha1::CThostFtdcInputOrderField};
 use serde_json::Value;
 use std::os::raw::c_char;

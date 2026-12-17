@@ -284,3 +284,25 @@ def test_configuration_and_method_boundaries():
     with pytest.raises((TypeError, ValueError)):
         TqCtp2("u", "p", "9999", None, "app", "code", md_front_url="tcp://md:1")
     assert not hasattr(TqApi, "sub_market_data")
+
+
+@pytest.mark.parametrize("offline_account_api", ["md"], indirect=True)
+def test_independent_feed_alongside_builtin_md_and_td_queries(offline_account_api):
+    from tqsdk_ctp2 import TqCtpMd
+
+    api, acct, feed = offline_account_api
+    builtin = api.sub_market_data(SYMBOL, timeout=3)
+    independent = TqCtpMd("offline", "example", "9999", "tcp://source1:1",
+                          name="observer", md_library_path=feed.md._name,
+                          user_product_info="0123456789", night_sessions={}).attach(api)
+    raw = independent.sub_market_data(SYMBOL, timeout=3)
+    assert raw is not builtin and raw.last_price == builtin.last_price == 102
+    assert set(api._data["trade"]) == {acct._account_key}
+    feed.md.md_tick(b"m2705", b"10:00:04", 0, 110, b"20261211")
+    pos = api.get_position(SYMBOL)
+    until(api, lambda: builtin.last_price == pos.last_price == 110)
+    assert raw.last_price == 102
+    assert api.get_margin_rates(SYMBOL) == [0.10125, 0.15678]
+    independent.detach()
+    until(api, lambda: raw.state == "unsubscribed")
+    assert api.sub_market_data(SYMBOL) is builtin

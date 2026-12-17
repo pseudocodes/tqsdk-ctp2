@@ -1,10 +1,5 @@
 //! One query lane per TraderApi session. Live reports never wait on this lane.
-use crate::{
-    margin::{MarginQuery, MarginRow},
-    pacing::QueryPacer,
-    query_rows::{RowKind, RowQuery},
-    state::{Driver, Phase},
-};
+use super::{Driver, Phase};
 use crossbeam_channel::Sender;
 use encoding_rs::GB18030;
 use serde_json::{json, Value};
@@ -484,6 +479,275 @@ impl Queries {
         }
     }
 }
+
+// Per-TraderApi query timing. Only the query lane observes this clock.
+
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+const IDLE_RESET: Duration = Duration::from_secs(2);
+const BUSY_MIN: Duration = Duration::from_millis(50);
+const BUSY_MAX: Duration = Duration::from_millis(800);
+
+pub(crate) struct QueryPacer {
+    pub next: Instant,
+    floor: Duration,
+    spacing: Duration,
+    last_accepted: Option<Instant>,
+    busy_delay: Duration,
+    rate_refusals: u8,
+}
+
+impl QueryPacer {
+    pub fn new(floor: Duration) -> Self {
+        Self {
+            next: Instant::now(),
+            floor,
+            spacing: floor,
+            last_accepted: None,
+            busy_delay: Duration::ZERO,
+            rate_refusals: 0,
+        }
+    }
+
+    pub fn record(&mut self, rc: i32, now: Instant) {
+        let elapsed = self.last_accepted.map(|t| now.saturating_duration_since(t));
+        let delay = match rc {
+            -2 => {
+                // The SDK still has an outstanding request. Do not learn a
+                // throughput limit from how long that request takes to clear.
+                self.rate_refusals = 0;
+                self.busy_delay = (self.busy_delay * 2).clamp(BUSY_MIN, BUSY_MAX);
+                self.busy_delay
+            }
+            -3 => {
+                // Probe short quotas first. On continued throttling aim at
+                // one second from the last acceptance, not from each refusal.
+                self.busy_delay = Duration::ZERO;
+                self.rate_refusals = self.rate_refusals.saturating_add(1);
+                let probe = match self.rate_refusals {
+                    1 => Duration::from_millis(150),
+                    2 => Duration::from_millis(300),
+                    _ => RATE_WINDOW,
+                };
+                let remaining = elapsed
+                    .filter(|&t| t < RATE_WINDOW)
+                    .map_or(RATE_WINDOW, |t| RATE_WINDOW - t);
+                probe.min(remaining).max(Duration::from_millis(100))
+            }
+            _ => {
+                if rc == 0 {
+                    // Pace subsequent queries in the same burst, including
+                    // other query kinds. An idle session may probe again.
+                    if let Some(interval) = elapsed {
+                        if interval >= IDLE_RESET {
+                            self.spacing = self.floor;
+                        } else if self.rate_refusals > 0 {
+                            self.spacing = interval.min(RATE_WINDOW);
+                        }
+                    }
+                    self.last_accepted = Some(now);
+                }
+                self.busy_delay = Duration::ZERO;
+                self.rate_refusals = 0;
+                self.spacing
+            }
+        };
+        self.next = now + delay.max(self.floor);
+    }
+}
+
+// Collect a single broker response in callback order. Never merge position lots or fee schedules.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Commission,
+    OrderCommission,
+    PositionDetails,
+}
+impl RowKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "commission" => Some(Self::Commission),
+            "order_commission" => Some(Self::OrderCommission),
+            "position_details" => Some(Self::PositionDetails),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Commission => "commission",
+            Self::OrderCommission => "order_commission",
+            Self::PositionDetails => "position_details",
+        }
+    }
+    pub fn valid_filter(self, exchange: &str, instrument: &str) -> bool {
+        if exchange.is_empty() && instrument.is_empty() {
+            return self == Self::PositionDetails;
+        }
+        matches!(exchange, "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX")
+            && !instrument.is_empty()
+            && instrument.len() < 81
+            && instrument
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+            && !instrument.trim().is_empty()
+    }
+}
+
+pub struct RowQuery {
+    pub token: u64,
+    pub kind: RowKind,
+    pub exchange: String,
+    pub instrument: String,
+    product: String,
+    rows: Vec<Value>,
+}
+impl RowQuery {
+    pub fn new(token: u64, kind: RowKind, exchange: &str, instrument: &str, product: &str) -> Self {
+        Self {
+            token,
+            kind,
+            exchange: exchange.into(),
+            instrument: instrument.into(),
+            product: product.into(),
+            rows: Vec::new(),
+        }
+    }
+    pub fn observe(&mut self, mut row: Value) -> Result<(), String> {
+        let exchange = row["exchange_id"].as_str().unwrap_or_default();
+        let instrument = row["instrument_id"].as_str().unwrap_or_default();
+        if instrument.is_empty() {
+            return Err("CTP returned a row without InstrumentID".into());
+        }
+        if !self.exchange.is_empty() && !exchange.is_empty() && exchange != self.exchange {
+            return Ok(());
+        }
+        if self.kind == RowKind::PositionDetails {
+            if !self.instrument.is_empty() && instrument != self.instrument {
+                return Ok(());
+            }
+            let ex = if exchange.is_empty() {
+                &self.exchange
+            } else {
+                exchange
+            };
+            row["symbol"] = if ex.is_empty() {
+                Value::Null
+            } else {
+                json!(format!("{ex}.{instrument}"))
+            };
+        } else {
+            let scope = if instrument == self.instrument {
+                "contract"
+            } else if instrument == self.product {
+                "product"
+            } else {
+                return Ok(());
+            };
+            // The order-fee request has no exchange filter. Python resolves a blank exchange
+            // against the instrument directory before exposing the result to the strategy.
+            let needs_resolution = self.kind == RowKind::OrderCommission && exchange.is_empty();
+            row["scope"] = json!(scope);
+            row["symbol"] = if needs_resolution {
+                Value::Null
+            } else {
+                json!(format!("{}.{}", self.exchange, self.instrument))
+            };
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+    pub fn result(&mut self) -> Result<Value, String> {
+        if self.rows.is_empty() && self.kind != RowKind::PositionDetails {
+            return Err(format!("no matching CTP {} rate", self.kind.name()));
+        }
+        Ok(Value::Array(std::mem::take(&mut self.rows)))
+    }
+}
+
+// Account speculation rates. Keep by-money, by-volume and IsRelative distinct.
+
+pub fn valid_contract(exchange: &str, instrument: &str) -> bool {
+    let product = instrument.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(exchange, "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX")
+        && !product.is_empty()
+        && product.bytes().all(|b| b.is_ascii_alphabetic())
+        && matches!(instrument.len() - product.len(), 3 | 4)
+        && instrument.len() < 81
+}
+#[derive(Debug, PartialEq)]
+pub struct MarginRow {
+    pub exchange: String,
+    pub instrument: String,
+    pub rates: [f64; 4],
+    pub relative: bool,
+}
+pub struct MarginQuery {
+    pub token: u64,
+    pub exchange: String,
+    pub instrument: String,
+    selected: Option<(u8, MarginRow)>,
+    conflict: bool,
+}
+impl MarginQuery {
+    pub fn new(token: u64, exchange: &str, instrument: &str) -> Self {
+        Self {
+            token,
+            exchange: exchange.into(),
+            instrument: instrument.into(),
+            selected: None,
+            conflict: false,
+        }
+    }
+    pub fn observe(&mut self, row: MarginRow) {
+        if !row.exchange.is_empty() && row.exchange != self.exchange {
+            return;
+        }
+        // Some fronts return a product-wide default for an explicit contract query.
+        let rank = if row.instrument == self.instrument {
+            2
+        } else if row.instrument
+            == self
+                .instrument
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+        {
+            1
+        } else {
+            return;
+        };
+        match &self.selected {
+            Some((old, _)) if *old > rank => (),
+            Some((old, prev)) if *old == rank => {
+                self.conflict |= prev.rates != row.rates || prev.relative != row.relative
+            }
+            _ => {
+                self.selected = Some((rank, row));
+                self.conflict = false;
+            }
+        }
+    }
+    pub fn result(&self) -> Result<Value, String> {
+        let (_, row) = self
+            .selected
+            .as_ref()
+            .ok_or("no matching CTP speculation margin rate")?;
+        if self.conflict {
+            return Err("conflicting CTP margin rates for this contract".into());
+        }
+        if row
+            .rates
+            .iter()
+            .any(|&v| !v.is_finite() || v.abs() >= 1e300 || (!row.relative && v < 0.0))
+        {
+            return Err("invalid CTP margin rate".into());
+        }
+        Ok(
+            json!({"symbol":format!("{}.{}",self.exchange,self.instrument),"source_instrument":row.instrument,
+            "long_by_money":row.rates[0],"short_by_money":row.rates[1],
+            "long_by_volume":row.rates[2],"short_by_volume":row.rates[3],"is_relative":row.relative}),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +764,7 @@ mod tests {
         fn statement(&self, _: u32, _: i32) -> i32 {
             self.0.replace(0)
         }
-        fn request(&self, phase: crate::state::Phase, _: i32) -> i32 {
+        fn request(&self, phase: Phase, _: i32) -> i32 {
             assert!(matches!(phase, Phase::Positions | Phase::Funds));
             self.0.replace(0)
         }
@@ -767,5 +1031,126 @@ mod tests {
         assert_eq!(e["query"], "funds");
         assert!(q.running.is_none() && q.waiting.is_empty());
         assert!(e.get("result").is_none());
+    }
+
+    #[test]
+    fn busy_wait_is_bounded_and_clears_on_admission() {
+        let mut pace = QueryPacer::new(Duration::from_millis(10));
+        for delay in [50, 100, 200, 400, 800, 800, 800] {
+            let now = pace.next;
+            pace.record(-2, now);
+            assert_eq!(pace.next - now, Duration::from_millis(delay));
+        }
+        let ready = pace.next;
+        pace.record(0, ready);
+        assert_eq!(pace.next - ready, Duration::from_millis(10));
+        let start = pace.next;
+        pace.record(-2, start);
+        assert_eq!(pace.next - start, BUSY_MIN);
+    }
+
+    #[test]
+    fn rate_limit_learns_from_last_admission_then_expires_after_idle() {
+        let mut pace = QueryPacer::new(Duration::from_millis(10));
+        let start = pace.next;
+        pace.record(0, start);
+        for offset in [160, 460, 1000] {
+            pace.record(-3, pace.next);
+            assert_eq!(pace.next - start, Duration::from_millis(offset));
+        }
+        for sec in 1..=5 {
+            pace.record(0, pace.next);
+            assert_eq!(pace.next - start, Duration::from_secs(sec + 1));
+        }
+        let after_idle = start + Duration::from_secs(9);
+        pace.record(0, after_idle);
+        assert_eq!(pace.next - after_idle, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn short_quota_and_busy_rejections_do_not_impose_a_one_second_floor() {
+        let mut pace = QueryPacer::new(Duration::from_millis(10));
+        let start = pace.next;
+        pace.record(0, start);
+        pace.record(-3, start + Duration::from_millis(100));
+        pace.record(0, pace.next);
+        assert_eq!(pace.next, start + Duration::from_millis(500));
+        let busy = pace.next;
+        pace.record(-2, busy);
+        pace.record(0, pace.next);
+        assert_eq!(pace.next, busy + BUSY_MIN + Duration::from_millis(250));
+    }
+
+    #[test]
+    fn repeated_refusals_without_an_admission_still_back_off() {
+        let mut pace = QueryPacer::new(Duration::from_millis(10));
+        for delay in [150, 300, 1000, 1000] {
+            let now = pace.next;
+            pace.record(-3, now);
+            assert_eq!(pace.next - now, Duration::from_millis(delay));
+        }
+        let busy = pace.next;
+        pace.record(-2, busy);
+        assert_eq!(pace.next - busy, BUSY_MIN);
+        let limited = pace.next;
+        pace.record(-3, limited);
+        assert_eq!(pace.next - limited, Duration::from_millis(150));
+    }
+
+    #[test]
+    fn only_explicit_position_query_can_read_all() {
+        for kind in [
+            RowKind::Commission,
+            RowKind::OrderCommission,
+            RowKind::PositionDetails,
+        ] {
+            assert_eq!(kind.valid_filter("", ""), kind == RowKind::PositionDetails);
+            for (ex, ins) in [
+                ("", "m2705"),
+                ("DCE", ""),
+                ("DCE", "m\0ALL"),
+                ("KQ", "i@SHFE.rb"),
+            ] {
+                assert!(!kind.valid_filter(ex, ins));
+            }
+            assert!(kind.valid_filter("SHFE", "SP au2610&au2704"));
+        }
+    }
+    #[test]
+    fn verify_exchange_when_the_request_cannot_filter_it() {
+        let mut q = RowQuery::new(1, RowKind::OrderCommission, "CFFEX", "IF2703", "IF");
+        q.observe(json!({"exchange_id":"DCE","instrument_id":"IF"}))
+            .unwrap();
+        assert!(q.result().is_err());
+        q.observe(json!({"exchange_id":"","instrument_id":"IF"}))
+            .unwrap();
+        let rows = q.result().unwrap();
+        assert!(rows[0]["symbol"].is_null());
+        assert_eq!(rows[0]["scope"], "product");
+    }
+
+    fn row(ex: &str, instrument: &str, ratio: f64) -> MarginRow {
+        MarginRow {
+            exchange: ex.into(),
+            instrument: instrument.into(),
+            rates: [ratio, ratio, 0., 0.],
+            relative: false,
+        }
+    }
+    #[test]
+    fn rejects_missing_conflicting_or_sentinel_rates() {
+        let mut q = MarginQuery::new(1, "DCE", "m2705");
+        q.observe(row("SHFE", "m2705", 0.2));
+        q.observe(row("DCE", "other", 0.1));
+        assert!(q.result().is_err());
+        q.observe(row("", "m", 0.12));
+        q.observe(row("DCE", "m", 0.14));
+        assert!(q.result().is_err());
+        q.observe(row("DCE", "m2705", 0.15));
+        q.observe(row("DCE", "m", 0.18));
+        assert_eq!(q.result().unwrap()["long_by_money"], 0.15);
+        let mut bad = MarginQuery::new(2, "DCE", "m2705");
+        bad.observe(row("", "m2705", f64::MAX));
+        assert!(bad.result().is_err());
     }
 }

@@ -1,18 +1,17 @@
-//! Per-account MdApi worker. It neither calls Python nor borrows the TD book.
-use crate::flow::FlowDir;
-use crate::valuation::market_time::{Source, Tick};
-use crate::valuation::Valuation;
-use crate::Config;
+//! Shared MdApi transport for account-bound and independent feeds. It neither calls Python nor borrows the TD book.
+mod group;
+mod hub;
+mod stats;
+mod time;
+
+use crate::common::{clock_ns, txt, Config, FlowDir};
 use chrono::{NaiveDate, NaiveTime};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use ctp2rs::{
-    ffi::{gb18030_cstr_i8_to_str, SetString},
-    v1alpha1::*,
-};
+use ctp2rs::{ffi::SetString, v1alpha1::*};
+pub(crate) use hub::NativeMdHub;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    os::raw::c_char,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -21,8 +20,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub(crate) use time::Tick;
 
-type Raw = CThostFtdcDepthMarketDataField;
+pub(crate) type Raw = CThostFtdcDepthMarketDataField;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Interest {
@@ -58,8 +58,9 @@ struct Shared {
 }
 
 struct Bus {
+    port: Option<Arc<hub::Port>>,
     inner: Mutex<Shared>,
-    td: Sender<()>,
+    trader: Sender<()>,
     ui: Sender<()>,
     changed: Sender<()>,
 }
@@ -73,6 +74,9 @@ impl Bus {
     }
 
     fn reset(&self, s: &mut Shared, symbol: &str) {
+        if self.port.is_some() {
+            return; // Independent feeds have no TD valuation consumer.
+        }
         s.prices.insert(
             symbol.to_owned(),
             Change {
@@ -80,7 +84,7 @@ impl Bus {
                 tick: None,
             },
         );
-        let _ = self.td.try_send(());
+        let _ = self.trader.try_send(());
     }
 
     fn status(&self, phase: &'static str, day: Option<String>) {
@@ -94,7 +98,11 @@ impl Bus {
         self.notify(&mut s);
     }
 
-    fn state(&self, s: &mut Shared, item: &Interest, state: &str, error: &str) {
+    fn state(&self, s: &mut Shared, item: &Interest, state: &'static str, error: &str) {
+        if let Some(port) = &self.port {
+            port.state(&item.symbol, item.revision, s.epoch, state, error);
+            return;
+        }
         s.display.insert(
             item.symbol.clone(),
             json!({"revision":item.revision,"epoch":s.epoch,
@@ -208,16 +216,16 @@ impl Client {
 }
 
 #[derive(Clone)]
-struct Settings {
-    fronts: Vec<String>,
-    library: PathBuf,
-    flow_path: Option<PathBuf>,
-    production: bool,
-    broker: String,
-    user: String,
-    password: String,
-    product: TThostFtdcProductInfoType,
-    timeout: Duration,
+pub(crate) struct Settings {
+    pub fronts: Vec<String>,
+    pub library: PathBuf,
+    pub flow_path: Option<PathBuf>,
+    pub production: bool,
+    pub broker: String,
+    pub user: String,
+    pub password: String,
+    pub product: TThostFtdcProductInfoType,
+    pub timeout: Duration,
 }
 pub(crate) struct Link {
     cfg: Settings,
@@ -227,18 +235,6 @@ pub(crate) struct Link {
 }
 
 pub(crate) fn link(c: &Config, fronts: Vec<String>, library: PathBuf) -> (Client, Link) {
-    let (td, prices_ready) = bounded(1);
-    let (ui, display_ready) = bounded(1);
-    let (changed, commands) = bounded(1);
-    let bus = Arc::new(Bus {
-        inner: Mutex::new(Shared {
-            phase: "starting",
-            ..Default::default()
-        }),
-        td,
-        ui,
-        changed,
-    });
     let cfg = Settings {
         fronts,
         library,
@@ -250,6 +246,23 @@ pub(crate) fn link(c: &Config, fronts: Vec<String>, library: PathBuf) -> (Client
         product: c.user_product_info,
         timeout: c.timeout,
     };
+    make_link(cfg, None)
+}
+
+pub(crate) fn make_link(cfg: Settings, port: Option<Arc<hub::Port>>) -> (Client, Link) {
+    let (trader, prices_ready) = bounded(1);
+    let (ui, display_ready) = bounded(1);
+    let (changed, commands) = bounded(1);
+    let bus = Arc::new(Bus {
+        port,
+        inner: Mutex::new(Shared {
+            phase: "starting",
+            ..Default::default()
+        }),
+        trader,
+        ui,
+        changed,
+    });
     (
         Client {
             bus: bus.clone(),
@@ -267,6 +280,11 @@ pub(crate) fn link(c: &Config, fronts: Vec<String>, library: PathBuf) -> (Client
 pub(crate) struct Worker {
     stop: Sender<()>,
     join: Option<JoinHandle<()>>,
+}
+impl Worker {
+    pub fn stop(&self) {
+        let _ = self.stop.try_send(());
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -301,15 +319,12 @@ impl Link {
         }
     }
 
-    pub fn feed(&self, val: &mut Valuation) {
+    /// Drain a batch while the subscription versions are stable. The
+    /// consumer decides how to apply a reset followed by an optional tick.
+    pub(crate) fn drain_prices(&self, mut apply: impl FnMut(&str, bool, Option<Tick>)) {
         let mut s = self.bus.inner.lock().unwrap();
         for (symbol, change) in std::mem::take(&mut s.prices) {
-            if change.reset {
-                val.reset_source(&symbol, Source::Md);
-            }
-            if let Some(tick) = change.tick {
-                val.price(&symbol, Source::Md, tick);
-            }
+            apply(&symbol, change.reset, change.tick);
         }
     }
 
@@ -343,21 +358,24 @@ impl Link {
     }
 }
 
-fn txt(bytes: &[c_char]) -> String {
-    gb18030_cstr_i8_to_str(bytes)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
 fn code(e: Option<&CThostFtdcRspInfoField>) -> i32 {
     e.map_or(0, |e| e.ErrorID)
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Stamped {
+    pub row: Raw,
+    pub callback_ns: u64,
+    pub received_at_ns: u64,
+}
+
 enum Event {
     Connected,
     Disconnected(i32),
     Login(i32, bool, i32, String),
     Ack(bool, String, i32, bool),
     Error(i32),
-    Depth(Box<Raw>),
+    Depth(Box<Stamped>),
 }
 struct Spi {
     events: Sender<Event>,
@@ -425,8 +443,17 @@ impl MdSpi for Spi {
         ));
     }
     fn on_rtn_depth_market_data(&mut self, row: Option<&Raw>) {
+        let callback_ns = clock_ns();
         if let Some(r) = row {
-            self.push(Event::Depth(Box::new(*r)));
+            let received_at_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            self.push(Event::Depth(Box::new(Stamped {
+                row: *r,
+                callback_ns,
+                received_at_ns,
+            })));
         }
     }
 }
@@ -443,17 +470,18 @@ fn timestamp(action: &str, time: &str, ms: i32) -> Option<i64> {
     )
 }
 
-fn price(v: f64) -> Option<f64> {
+pub(crate) fn price(v: f64) -> Option<f64> {
     (v.abs() < 1e20).then_some(v)
 }
-fn volume(v: i32) -> i32 {
+pub(crate) fn volume(v: i32) -> i32 {
     if v < 0 || v == i32::MAX {
         0
     } else {
         v
     }
 }
-fn fields(r: &Raw, seq: u64) -> Option<(Value, Tick)> {
+pub(crate) fn fields(frame: &Stamped, seq: u64) -> Option<(Value, Tick)> {
+    let r = &frame.row;
     let day = txt(&r.TradingDay);
     let action = txt(&r.ActionDay);
     let time = txt(&r.UpdateTime);
@@ -472,7 +500,7 @@ fn fields(r: &Raw, seq: u64) -> Option<(Value, Tick)> {
     let mut data = json!({
         "state":"live","last_error":"","seq":seq,"datetime":stamp,"trading_day":day,
         "action_day":action,"update_time":time,"update_millisec":ms,
-        "received_at_ns":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
+        "received_at_ns":frame.received_at_ns,
         "last_price":price(r.LastPrice),"volume":volume(r.Volume),"amount":price(r.Turnover),
         "open_interest":price(r.OpenInterest),"pre_open_interest":price(r.PreOpenInterest),
         "average_price_raw":price(r.AveragePrice),"open":price(r.OpenPrice),"highest":price(r.HighestPrice),
@@ -517,7 +545,7 @@ struct Active {
 struct Batch {
     subscribe: bool,
     awaiting: Interests,
-    early: BTreeMap<String, Vec<Raw>>,
+    early: BTreeMap<String, Vec<Stamped>>,
     deadline: Instant,
 }
 
@@ -529,7 +557,8 @@ struct Connection<'a> {
 }
 
 impl Connection<'_> {
-    fn depth(&mut self, row: &Raw) -> Result<(), String> {
+    fn depth(&mut self, frame: &Stamped) -> Result<(), String> {
+        let row = &frame.row;
         let id = txt(&row.InstrumentID);
         let Some(a) = self.active.get_mut(&id) else {
             if let Some(batch) = self
@@ -541,7 +570,7 @@ impl Connection<'_> {
                 if frames.len() >= 64 {
                     return Err("MD early frame limit exceeded".into());
                 }
-                frames.push(*row);
+                frames.push(*frame);
             }
             return Ok(());
         };
@@ -550,7 +579,19 @@ impl Connection<'_> {
         if !ex.is_empty() && sym.split_once('.').unwrap().0 != ex {
             return Ok(());
         }
-        let Some((mut data, tick)) = fields(row, a.seq + 1) else {
+        if let Some(port) = &self.bus.port {
+            let mut s = self.bus.inner.lock().unwrap();
+            if s.desired.get(&id) != Some(&a.item) {
+                return Ok(());
+            }
+            s.received += 1;
+            let epoch = s.epoch;
+            let day = s.day.parse().unwrap_or_default();
+            drop(s);
+            port.depth(sym, a.item.revision, epoch, day, frame);
+            return Ok(());
+        }
+        let Some((mut data, tick)) = fields(frame, a.seq + 1) else {
             return Ok(());
         };
         let mut s = self.bus.inner.lock().unwrap();
@@ -565,7 +606,7 @@ impl Connection<'_> {
             let change = s.prices.entry(sym.clone()).or_default();
             if change.tick.is_none_or(|old| tick.us > old.us) {
                 change.tick = Some(tick);
-                let _ = self.bus.td.try_send(());
+                let _ = self.bus.trader.try_send(());
             }
         }
         data["revision"] = json!(a.item.revision);
@@ -696,7 +737,7 @@ fn run(
     loop {
         let before = bus.inner.lock().unwrap().received;
         let result = {
-            let flow = FlowDir::md(cfg.flow_path.as_deref())?;
+            let flow = FlowDir::market(cfg.flow_path.as_deref())?;
             connect(&cfg, bus, &commands, &quit, day, &flow)
         };
         if bus.inner.lock().unwrap().received != before {
@@ -725,6 +766,7 @@ fn connect(
     flow: &FlowDir,
 ) -> Result<(), String> {
     bus.status("connecting", None);
+    clock_ns();
     let (events, rx) = bounded(8192);
     let overflow = Arc::new(AtomicBool::new(false));
     let mut spi = Box::new(Spi {
@@ -755,6 +797,9 @@ fn connect(
             return Ok(());
         }
         if overflow.load(Ordering::Acquire) {
+            if let Some(port) = &bus.port {
+                port.overflow();
+            }
             return Err("MD callback queue overflow".into());
         }
         if ready && reconcile {
@@ -853,30 +898,33 @@ mod tests {
             production: true,
             timeout: Duration::from_secs(2),
         };
-        let (reader, td) = link(&config, vec![], PathBuf::new());
+        let (reader, trader) = link(&config, vec![], PathBuf::new());
         let (tx, rx) = crossbeam_channel::unbounded();
-        td.send_mark(
-            &tx,
-            1,
-            json!({"positions":{"A":{"last_price":100},"B":{"last_price":101}},
+        trader
+            .send_mark(
+                &tx,
+                1,
+                json!({"positions":{"A":{"last_price":100},"B":{"last_price":101}},
             "accounts":{"CNY":{"balance":20}},"missing":["A"]}),
-        )
-        .unwrap();
-        td.send_mark(
-            &tx,
-            1,
-            json!({"positions":{"A":{"last_price":103}},
+            )
+            .unwrap();
+        trader
+            .send_mark(
+                &tx,
+                1,
+                json!({"positions":{"A":{"last_price":103}},
             "accounts":{"CNY":{"balance":30}},"missing":[]}),
-        )
-        .unwrap();
+            )
+            .unwrap();
         tx.send(json!({"kind":"snapshot","generation":2})).unwrap();
-        td.send_mark(
-            &tx,
-            2,
-            json!({"positions":{"B":{"last_price":104}},
+        trader
+            .send_mark(
+                &tx,
+                2,
+                json!({"positions":{"B":{"last_price":104}},
             "accounts":{"CNY":{"balance":40}},"missing":[]}),
-        )
-        .unwrap();
+            )
+            .unwrap();
         assert_eq!(rx.len(), 3);
         let first = reader.resolve(rx.recv().unwrap());
         assert_eq!(first["marks"]["positions"]["A"]["last_price"], 103);

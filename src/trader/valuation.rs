@@ -1,13 +1,7 @@
 //! CTP reports live lots and query-based financials on different clocks.
 //! No trade price, provisional fee or estimated margin enters the query basis.
-#[path = "market_time.rs"]
-pub(crate) mod market_time;
-
-#[cfg(test)]
-#[path = "market_time_tests.rs"]
-mod market_time_tests;
-
-use crate::book::{n, query_lots, s, LotKey};
+use super::book::{n, query_lots, s, terminal, LotKey};
+use crate::market::{Link, Tick};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,17 +47,17 @@ struct Side {
 }
 impl Side {
     fn seed(&mut self, row: &Value) {
-        let (td, his) = query_lots(row);
+        let (today, his) = query_lots(row);
         let split = matches!(s(row, "exchange"), "SHFE" | "INE");
         let bucket = usize::from(split && s(row, "date") == "2");
         if !split || bucket == 1 {
             self.yd += n(row, "yd");
         }
         self.closed += number(row, "close_profit");
-        if td + his == 0 {
+        if today + his == 0 {
             return;
         }
-        self.quantity += td + his;
+        self.quantity += today + his;
         self.open[bucket] += number(row, "open_cost");
         self.held[bucket] += number(row, "position_cost");
         self.margin += number(row, "margin");
@@ -324,7 +318,7 @@ impl Account {
 
 #[derive(Default)]
 pub(crate) struct Valuation {
-    prices: Option<market_time::Prices>,
+    prices: Option<Prices>,
     positions: BTreeMap<String, Position>,
     dirty: BTreeSet<String>,
     pending_quotes: BTreeSet<String>,
@@ -400,15 +394,13 @@ impl Valuation {
     }
     pub fn sync_live(&mut self, orders: &BTreeMap<String, Value>, live: &Quantities) {
         let mut lots = BTreeMap::<String, [Lots; 4]>::new();
-        for (k, (td, his)) in live {
+        for (k, (today, his)) in live {
             let l = &mut lots.entry(symbol(k)).or_default()[group(k.4, &k.2)];
-            l.today += td;
+            l.today += today;
             l.history += his;
         }
         for o in orders.values() {
-            if crate::book::terminal(o)
-                || !matches!(s(o, "offset"), "1" | "3" | "4")
-                || s(o, "hedge").is_empty()
+            if terminal(o) || !matches!(s(o, "offset"), "1" | "3" | "4") || s(o, "hedge").is_empty()
             {
                 continue;
             }
@@ -514,5 +506,295 @@ impl Valuation {
         self.account_dirty = false;
         self.status_changed = false;
         json!({"positions":positions,"accounts":accounts,"missing":missing,"pending_trades":self.pending_trades})
+    }
+}
+
+// Dual-source pricing. Only the owner of Valuation (the TD worker) selects prices.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Quote,
+    Ctp,
+}
+
+struct Selected {
+    source: Source,
+    tick: Tick,
+    valid: bool,
+}
+
+// Separate from Quote::PartialEq: a newer time with the same price only
+// advances the watermark. One Valuation belongs to one TD login.
+struct Prices {
+    day: u32,
+    latest: BTreeMap<String, Selected>,
+}
+
+impl Valuation {
+    pub(super) fn feed_market(&mut self, link: &Link) {
+        link.drain_prices(|symbol, reset, tick| {
+            if reset {
+                self.reset_source(symbol, Source::Ctp);
+            }
+            if let Some(tick) = tick {
+                self.price(symbol, Source::Ctp, tick);
+            }
+        });
+    }
+
+    pub(crate) fn enable_timed_prices(&mut self, day: &str) {
+        self.prices = Some(Prices {
+            day: day.parse().expect("validated TD trading day"),
+            latest: BTreeMap::new(),
+        });
+    }
+
+    fn price(&mut self, symbol: &str, source: Source, tick: Tick) {
+        let Some(prices) = self.prices.as_mut() else {
+            return;
+        };
+        if !tick.valid(prices.day)
+            || prices
+                .latest
+                .get(symbol)
+                .is_some_and(|old| old.tick.us >= tick.us)
+        {
+            return;
+        }
+        prices.latest.insert(
+            symbol.to_owned(),
+            Selected {
+                source,
+                tick,
+                valid: true,
+            },
+        );
+        self.seed_price(symbol);
+    }
+
+    // MD can precede a position. Never create a position from a tick.
+    fn seed_price(&mut self, symbol: &str) {
+        let Some(best) = self.prices.as_ref().and_then(|p| p.latest.get(symbol)) else {
+            return;
+        };
+        let Some(p) = self.positions.get_mut(symbol) else {
+            return;
+        };
+        if !best.valid {
+            return;
+        }
+        self.status_changed |= p.disconnected;
+        p.disconnected = false;
+        p.quote.price = Some(best.tick.price);
+        let pre = best.tick.pre_settlement;
+        if pre > 0. && pre < 1e20 {
+            p.quote.pre_settlement = Some(pre);
+        }
+        self.pending_quotes.insert(symbol.to_owned());
+    }
+
+    fn reset_source(&mut self, symbol: &str, source: Source) {
+        let Some(last) = self.prices.as_mut().and_then(|p| p.latest.get_mut(symbol)) else {
+            return;
+        };
+        if last.source != source || !last.valid {
+            return;
+        }
+        last.valid = false; // Retain the time across disconnects and unsubscribes.
+        if let Some(p) = self.positions.get_mut(symbol) {
+            self.status_changed |= !p.disconnected;
+            p.disconnected = true;
+            p.quote.price = p.marked.as_ref().and_then(|q| q.price);
+            self.pending_quotes.insert(symbol.to_owned());
+        }
+    }
+
+    fn timed_quote(&mut self, symbol: &str, fields: &Value) {
+        if fields.is_null() || fields["reset"] == true {
+            self.reset_source(symbol, Source::Quote);
+        }
+        if let Some(p) = self.positions.get_mut(symbol) {
+            // Static fields are useful even when this quote loses to MD.
+            if let Some(class) = fields["ins_class"].as_str().filter(|c| !c.is_empty()) {
+                p.quote.class = class.into();
+            }
+            let mult = number(fields, "volume_multiple");
+            if mult > 0. && mult < 1e20 {
+                p.quote.multiple = Some(mult);
+            }
+            self.pending_quotes.insert(symbol.to_owned());
+        }
+        if let Some(us) = fields["timestamp_us"].as_i64() {
+            self.price(
+                symbol,
+                Source::Quote,
+                Tick {
+                    day: self.prices.as_ref().unwrap().day,
+                    us,
+                    price: number(fields, "last_price"),
+                    pre_settlement: number(fields, "pre_settlement"),
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Exercise the production time selector without a vendor connection.
+    use super::{Source, Tick, Valuation};
+    use crate::trader::{book::Book, Rows};
+    use serde_json::{json, Value};
+
+    const SYMBOL: &str = "DCE.m2705";
+    const DAY: u32 = 20261211;
+    const OPEN_US: i64 = 1_796_954_400_000_000; // 2026-12-11 10:00:00 +08:00
+
+    fn ctp_tick(ms: i64, price: f64) -> Tick {
+        Tick {
+            day: DAY,
+            us: OPEN_US + ms * 1000,
+            price,
+            pre_settlement: 95.,
+        }
+    }
+
+    fn account() -> Book {
+        let mut book = Book::default();
+        book.login(&json!({"day":DAY.to_string()})).unwrap();
+        book.initialize(Rows {
+            positions: vec![
+                json!({"exchange":"DCE","instrument":"m2705","hedge":"1","direction":"2",
+                "quantity":3,"today":1,"yd":2,"open_cost":2800,"position_cost":2900,
+                "margin":18,"position_profit":100,"close_profit":0}),
+            ],
+            funds: vec![
+                json!({"currency":"CNY","ctp_balance":101,"ctp_available":81,
+                "margin":18,"position_profit":100}),
+            ],
+            ..Rows::default()
+        })
+        .unwrap();
+        book.publish();
+        book
+    }
+
+    fn quote(us: i64, last_price: f64) -> Value {
+        json!({"timestamp_us":OPEN_US + us,"last_price":last_price})
+    }
+
+    fn verify_mark(marks: &Value, price: f64, balance: f64) {
+        let position = &marks["positions"][SYMBOL];
+        let funds = &marks["accounts"]["CNY"];
+        assert_eq!(position["last_price"], price);
+        assert_eq!(position["pos_long_today"], 1);
+        assert_eq!(position["pos_long_his"], 2);
+        assert_eq!(position["position_profit"], 30. * price - 2900.);
+        assert_eq!(funds["balance"], balance);
+        assert_eq!(funds["available"], balance - 20.);
+        assert_eq!(funds["margin"], 18.);
+    }
+
+    #[test]
+    fn newer_only_under_reordering_and_equal_prices() {
+        let mut book = account();
+        let v = &mut book.valuation;
+        v.enable_timed_prices("20261211");
+        v.feed(&json!({SYMBOL:{"timestamp_us":OPEN_US,"last_price":100,"volume_multiple":10,"ins_class":"FUTURE"}}));
+        verify_mark(&v.refresh_quotes().unwrap(), 100., 101.);
+        v.price(SYMBOL, Source::Ctp, ctp_tick(2100, 102.));
+        verify_mark(&v.refresh_quotes().unwrap(), 102., 161.);
+        v.timed_quote(SYMBOL, &quote(1_950_000, 99.));
+        v.timed_quote(SYMBOL, &quote(2_100_000, 98.));
+        assert!(v.refresh_quotes().is_none());
+        v.timed_quote(SYMBOL, &quote(2_100_001, 103.));
+        v.price(SYMBOL, Source::Ctp, ctp_tick(2100, 96.));
+        verify_mark(&v.refresh_quotes().unwrap(), 103., 191.);
+        // Same price advances time without repricing.
+        v.price(SYMBOL, Source::Ctp, ctp_tick(3000, 103.));
+        v.timed_quote(SYMBOL, &quote(2_999_999, 150.));
+        assert!(v.refresh_quotes().is_none());
+        v.reset_source(SYMBOL, Source::Quote);
+        assert!(v.refresh_quotes().is_none());
+        v.reset_source(SYMBOL, Source::Ctp);
+        assert_eq!(v.refresh_quotes().unwrap()["missing"], json!([SYMBOL]));
+        v.timed_quote(SYMBOL, &quote(2_999_999, 150.));
+        assert!(v.refresh_quotes().is_none());
+        v.timed_quote(SYMBOL, &quote(3_000_001, 104.));
+        verify_mark(&v.refresh_quotes().unwrap(), 104., 221.);
+        assert_eq!(book.publish()["query_generation"], 1);
+    }
+
+    #[test]
+    fn independent_sessions_days_and_symbols_reject_bad_ticks() {
+        for bad in [f64::NAN, f64::INFINITY, f64::MAX, 0.] {
+            assert!(!ctp_tick(1, bad).valid(DAY));
+        }
+        assert!(!ctp_tick(1000, 100.).valid(20261214));
+        assert!(!Tick {
+            us: 0,
+            ..ctp_tick(0, 1.)
+        }
+        .valid(DAY));
+        assert!(!Tick {
+            day: 20261214,
+            ..ctp_tick(0, 1.)
+        }
+        .valid(20261214));
+        let mut a = account();
+        let mut b = account();
+        for book in [&mut a, &mut b] {
+            book.valuation.enable_timed_prices("20261211");
+            book.valuation
+                .feed(&json!({SYMBOL:{"volume_multiple":10,"ins_class":"FUTURE"}}));
+        }
+        a.valuation.price(SYMBOL, Source::Ctp, ctp_tick(2100, 102.));
+        b.valuation.price(SYMBOL, Source::Ctp, ctp_tick(1000, 101.));
+        a.valuation
+            .price("DCE.a2705", Source::Ctp, ctp_tick(1000, 50.));
+        assert!(!a.valuation.positions.contains_key("DCE.a2705"));
+        verify_mark(&a.valuation.refresh_quotes().unwrap(), 102., 161.);
+        verify_mark(&b.valuation.refresh_quotes().unwrap(), 101., 131.);
+        let v = &mut a.valuation;
+        v.enable_timed_prices("20261214");
+        // Friday night and Saturday morning belong to the same trading day.
+        let night = Tick {
+            day: 20261214,
+            us: 1_796_994_000_000_000,
+            ..ctp_tick(0, 105.)
+        };
+        v.price(SYMBOL, Source::Ctp, night);
+        verify_mark(&v.refresh_quotes().unwrap(), 105., 251.);
+        v.timed_quote(
+            SYMBOL,
+            &json!({"timestamp_us":1_797_004_860_000_000_i64,"last_price":106}),
+        );
+        v.price(SYMBOL, Source::Ctp, night);
+        verify_mark(&v.refresh_quotes().unwrap(), 106., 281.);
+    }
+
+    #[test]
+    fn md_before_position_and_late_contract_metadata() {
+        let mut v = Valuation::default();
+        v.enable_timed_prices("20261211");
+        v.price(SYMBOL, Source::Ctp, ctp_tick(2100, 102.));
+        assert!(v.positions.is_empty());
+        v.trade(&(
+            "DCE".into(),
+            "m2705".into(),
+            "1".into(),
+            String::new(),
+            true,
+        ));
+        v.timed_quote(
+            SYMBOL,
+            &json!({"last_price":99,"timestamp_us":OPEN_US,"volume_multiple":10,"ins_class":"FUTURE"}),
+        );
+        v.timed_quote(SYMBOL, &json!({"last_price":150}));
+        v.timed_quote(SYMBOL, &json!({"timestamp_us":OPEN_US+10_000_000}));
+        let p = &v.positions[SYMBOL];
+        assert_eq!(p.quote.price, Some(102.));
+        assert_eq!(p.quote.multiple, Some(10.));
+        assert_eq!(p.quote.class, "FUTURE");
     }
 }

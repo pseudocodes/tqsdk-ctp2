@@ -1,5 +1,5 @@
 //! Live quantities and broker-query quantities have independent writers.
-use crate::state::Rows;
+use super::{turnover_consistent, valuation::Valuation, Rows};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -70,7 +70,7 @@ pub struct Book {
     command_errors: Vec<Value>,
     seen_errors: HashSet<(String, bool, i32)>,
     rows: Rows,
-    pub(crate) valuation: crate::valuation::Valuation,
+    pub(crate) valuation: Valuation,
     live: BTreeMap<LotKey, (i64, i64)>,
     pub orders: BTreeMap<String, Value>,
     trades: BTreeMap<String, Value>,
@@ -403,8 +403,7 @@ impl Book {
         self.sync_combinations();
         let quiet = trades_at_send == self.trades.len();
         let aligned = self.aligned();
-        let behind =
-            !aligned || !crate::state::turnover_consistent(&positions, self.trades.values(), true);
+        let behind = !aligned || !turnover_consistent(&positions, self.trades.values(), true);
         self.valuation.positions(&positions, &self.live, behind);
         self.position_seq += 1;
         self.covered[0] = self.covered[0].max(pair);
@@ -458,10 +457,10 @@ impl Book {
         self.seq += 1;
         self.valuation.sync_live(&self.orders, &self.live);
         let mut live: BTreeMap<String, [i64; 4]> = BTreeMap::new();
-        for ((ex, ins, _, _, long), (td, his)) in &self.live {
+        for ((ex, ins, _, _, long), (today, his)) in &self.live {
             let a = live.entry(format!("{ex}.{ins}")).or_default();
             let i = if *long { 0 } else { 2 };
-            a[i] += td;
+            a[i] += today;
             a[i + 1] += his;
         }
         json!({
@@ -477,7 +476,3 @@ impl Book {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "book_tests.rs"]
-mod tests;

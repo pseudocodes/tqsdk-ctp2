@@ -1,22 +1,14 @@
+//! CTP TraderApi implementation of the trader session driver.
+use super::{book, orders, queries, Driver, Phase, RowKind, SpiEvent};
 use crate::{
-    flow::FlowDir,
-    query_rows::RowKind,
-    state::{self, Driver, Phase, SpiEvent},
-    Config,
+    common::{txt, Config, FlowDir},
+    market,
 };
 use crossbeam_channel::{Receiver, Sender};
-use ctp2rs::{
-    ffi::{gb18030_cstr_i8_to_str, SetString},
-    v1alpha1::*,
-};
+use ctp2rs::{ffi::SetString, v1alpha1::*};
 use serde_json::{json, Value};
 use std::{cell::Cell, os::raw::c_char, path::Path, time::Instant};
 
-fn txt(b: &[c_char]) -> String {
-    gb18030_cstr_i8_to_str(b)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
-}
 fn ch(x: c_char) -> String {
     (x as u8 as char).to_string()
 }
@@ -252,7 +244,7 @@ impl TraderSpi for Spi {
                 r.HedgeFlag as u8 == b'1'
                     && self.fee_scope_matches(&r.BrokerID, r.InvestorRange, &r.InvestorID)
             })
-            .map(|r| crate::margin::MarginRow {
+            .map(|r| queries::MarginRow {
                 exchange: txt(&r.ExchangeID),
                 instrument: txt(&r.InstrumentID),
                 rates: [
@@ -348,7 +340,7 @@ impl TraderSpi for Spi {
         id: i32,
         last: bool,
     ) {
-        let part = row.map(|r| crate::queries::Part {
+        let part = row.map(|r| queries::Part {
             day: txt(&r.TradingDay),
             seq: r.SequenceNo,
             content: r
@@ -363,7 +355,7 @@ impl TraderSpi for Spi {
     reply!(on_rsp_qry_trade, CThostFtdcTradeField, Trades, trade_row);
 }
 struct Gateway<'a> {
-    md: Option<crate::md::Link>,
+    market: Option<market::Link>,
     api: TraderApi,
     cfg: &'a Config,
     // Enabled only for diagnostics. No account, contract, payload or credentials are logged.
@@ -388,8 +380,8 @@ impl Gateway<'_> {
     }
 }
 impl Driver for Gateway<'_> {
-    fn md(&self) -> Option<&crate::md::Link> {
-        self.md.as_ref()
+    fn market(&self) -> Option<&market::Link> {
+        self.market.as_ref()
     }
     fn records(&self, kind: RowKind, exchange: &str, instrument: &str, id: i32) -> i32 {
         macro_rules! request {
@@ -446,11 +438,11 @@ impl Driver for Gateway<'_> {
         })
     }
     fn place(&self, p: &Value, reference: &str, id: i32) -> Result<i32, String> {
-        let mut q = crate::orders::input(p, self.cfg, reference, id)?;
+        let mut q = orders::input(p, self.cfg, reference, id)?;
         Ok(self.api.req_order_insert(&mut q, id))
     }
     fn cancel(&self, o: &Value, id: i32) -> Result<i32, String> {
-        use crate::book::{n, s};
+        use book::{n, s};
         if s(o, "reference").is_empty() {
             return Err("missing CTP cancellation identity".into());
         }
@@ -530,12 +522,12 @@ pub fn run(
     quit: &Receiver<()>,
     out: &Sender<Value>,
     commands: &Receiver<Value>,
-    md: Option<crate::md::Link>,
+    market: Option<market::Link>,
 ) -> Result<(), String> {
     if !Path::new(&c.library).is_file() {
         return Err("CTP trader library not found; set TQCTP2_TRADER_LIBRARY".into());
     }
-    let flow = FlowDir::td(c.flow_path.as_deref())?;
+    let flow = FlowDir::trader(c.flow_path.as_deref())?;
     let (tx, rx) = crossbeam_channel::unbounded();
     // Drop order matters: API unregisters/releases the C++ SPI trampoline before the owning Box.
     let mut spi = Box::new(Spi {
@@ -555,19 +547,19 @@ pub fn run(
     api.subscribe_public_topic(THOST_TE_RESUME_TYPE::THOST_TERT_QUICK);
     api.init();
     let driver = Gateway {
-        md,
+        market,
         api,
         cfg: &c,
         previous_query: (std::env::var("TQCTP2_TRACE_QUERIES").as_deref() == Ok("1"))
             .then(|| Cell::new(None)),
     };
-    state::drive(
+    super::drive(
         &driver,
         &rx,
         quit,
         out,
         commands,
         c.timeout,
-        state::QUERY_POLL,
+        super::QUERY_POLL,
     )
 }

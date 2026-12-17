@@ -62,6 +62,7 @@ def main():
             api.unsub_market_data(depth.symbol, account=acct)
             wait_for(api, lambda: depth.state == "unsubscribed", args.timeout)
             report(stage, state=depth.state)
+            time.sleep(10)
         report("closed")
         return 0
     except Exception as exc:

@@ -1,17 +1,11 @@
-mod book;
-mod flow;
-mod gateway;
-mod margin;
-mod md;
-mod orders;
-mod pacing;
-mod queries;
-mod query_rows;
-mod state;
-mod valuation;
+//! Python extension entry point and the account-bound native session.
+mod common;
+mod market;
+mod trader;
 
+pub use common::Config;
+use common::{product_info, FrontAddresses};
 use crossbeam_channel::{Receiver, Sender};
-use ctp2rs::v1alpha1::TThostFtdcProductInfoType;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::{json, Value};
@@ -22,98 +16,15 @@ use std::{
     time::Duration,
 };
 
-pub struct Config {
-    pub fronts: Vec<String>,
-    pub broker: String,
-    pub user: String,
-    pub password: String,
-    pub app: String,
-    pub code: String,
-    pub user_product_info: TThostFtdcProductInfoType,
-    pub library: PathBuf,
-    pub flow_path: Option<PathBuf>,
-    pub production: bool,
-    pub timeout: Duration,
-}
-
-#[derive(FromPyObject)]
-enum FrontAddresses {
-    One(String),
-    Multiple(Vec<String>),
-}
-
-impl FrontAddresses {
-    fn normalized(self) -> PyResult<Vec<String>> {
-        let input = match self {
-            Self::One(address) => vec![address],
-            Self::Multiple(addresses) => addresses,
-        };
-        if input.is_empty() {
-            return Err(PyValueError::new_err(
-                "at least one CTP front address is required",
-            ));
-        }
-        let mut fronts = Vec::new();
-        // Parse once for both the public constructor and direct native
-        // sessions. An empty segment is an invalid front, not a separator.
-        let addresses = input.iter().flat_map(|s| s.split(',')).map(str::trim);
-        for (i, address) in addresses.enumerate() {
-            if !valid_front(address) {
-                return Err(PyValueError::new_err(format!(
-                    "invalid CTP front at index {i}: expected tcp://host:port"
-                )));
-            }
-            if !fronts.iter().any(|front| front == address) {
-                fronts.push(address.to_owned());
-            }
-        }
-        Ok(fronts)
-    }
-}
-
-fn valid_front(address: &str) -> bool {
-    let Some((host, port)) = address
-        .strip_prefix("tcp://")
-        .and_then(|s| s.rsplit_once(':'))
-    else {
-        return false;
-    };
-    let valid_host = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        ip.parse::<std::net::Ipv6Addr>().is_ok()
-    } else {
-        !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    };
-    valid_host
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
-}
-
 #[pyfunction]
 fn normalize_fronts(front: FrontAddresses) -> PyResult<Vec<String>> {
     front.normalized()
 }
 
-/// ASCII product identifier. The CTP field includes its terminating NUL.
-fn product_info(value: &str) -> Result<TThostFtdcProductInfoType, &'static str> {
-    let value = value.split('\0').next().unwrap_or_default();
-    if !value.is_ascii() {
-        return Err("user_product_info must be ASCII");
-    }
-    let mut field = TThostFtdcProductInfoType::default();
-    let capacity = field.len() - 1;
-    for (dest, byte) in field[..capacity].iter_mut().zip(value.bytes()) {
-        *dest = byte as _;
-    }
-    Ok(field)
-}
-
 #[pyclass]
 struct NativeSession {
     events: Receiver<Value>,
-    md: Option<md::Client>,
+    market: Option<market::Client>,
     stop: Sender<()>,
     commands: Sender<Value>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -177,10 +88,10 @@ impl NativeSession {
             production,
             timeout: Duration::from_secs_f64(timeout),
         };
-        let (md, link) = match (md_front, md_library) {
+        let (market, link) = match (md_front, md_library) {
             (None, None) => (None, None),
             (Some(front), Some(path)) => {
-                let (client, link) = md::link(&cfg, front.normalized()?, PathBuf::from(path));
+                let (client, link) = market::link(&cfg, front.normalized()?, PathBuf::from(path));
                 (Some(client), Some(link))
             }
             _ => {
@@ -196,7 +107,7 @@ impl NativeSession {
             .name("tq-ctp2".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    gateway::run(cfg, &quit, &tx, &command_rx, link)
+                    trader::run(cfg, &quit, &tx, &command_rx, link)
                 }));
                 match result {
                     Ok(Ok(())) => (),
@@ -211,7 +122,7 @@ impl NativeSession {
             .map_err(|_| PyRuntimeError::new_err("cannot start CTP worker"))?;
         Ok(NativeSession {
             events,
-            md,
+            market,
             commands,
             stop,
             worker: Mutex::new(Some(worker)),
@@ -240,7 +151,7 @@ impl NativeSession {
             .map_err(|_| PyRuntimeError::new_err("native market queue unavailable"))
     }
     fn query_margin_rates(&self, token: u64, exchange: &str, instrument: &str) -> PyResult<()> {
-        if !crate::margin::valid_contract(exchange, instrument) {
+        if !trader::valid_contract(exchange, instrument) {
             return Err(PyValueError::new_err(
                 "expected an exchange-qualified futures contract",
             ));
@@ -256,7 +167,7 @@ impl NativeSession {
         instrument: &str,
         product: &str,
     ) -> PyResult<()> {
-        let kind = crate::query_rows::RowKind::parse(kind)
+        let kind = trader::RowKind::parse(kind)
             .ok_or_else(|| PyValueError::new_err("unknown CTP query"))?;
         if !kind.valid_filter(exchange, instrument) {
             return Err(PyValueError::new_err("invalid CTP contract filter"));
@@ -278,7 +189,7 @@ impl NativeSession {
             .map_err(|_| PyRuntimeError::new_err("native command queue unavailable"))
     }
     fn change_md(&self, rows: Vec<(String, u64)>, subscribe: bool) -> PyResult<()> {
-        self.md
+        self.market
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("MD disabled"))?
             .change(rows, subscribe)
@@ -287,22 +198,26 @@ impl NativeSession {
 
     /// Non-consuming read of readiness, epoch and TD revaluation count.
     fn md_progress(&self) -> Option<(bool, u64, u64)> {
-        self.md.as_ref().map(md::Client::progress)
+        self.market.as_ref().map(market::Client::progress)
     }
 
     fn drain_md(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.md.as_ref().map(|md| md.drain().to_string()))
+        py.detach(|| {
+            self.market
+                .as_ref()
+                .map(|market| market.drain().to_string())
+        })
     }
 
     /// One Python reader. Blocking wait releases the GIL. None means the worker exited.
     fn recv(&self, py: Python<'_>) -> Option<String> {
         py.detach(|| {
-            let Some(md) = &self.md else {
+            let Some(market) = &self.market else {
                 return self.events.recv().ok().map(|v| v.to_string());
             };
             crossbeam_channel::select! {
-                recv(self.events)->v=>v.ok().map(|v|md.resolve(v).to_string()),
-                recv(md.display_ready)->_=>Some(r#"{"kind":"md_dirty"}"#.to_owned()),
+                recv(self.events)->v=>v.ok().map(|v|market.resolve(v).to_string()),
+                recv(market.display_ready)->_=>Some(r#"{"kind":"md_dirty"}"#.to_owned()),
             }
         })
     }
@@ -329,26 +244,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let libraries = module.py().import("tqsdk_ctp2.libraries")?;
     module.add("default_library", libraries.getattr("default_library")?)?;
     module.add_function(wrap_pyfunction!(normalize_fronts, module)?)?;
+    module.add_class::<market::NativeMdHub>()?;
     module.add_class::<NativeSession>()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn product_info_preserves_the_c_string_boundary() {
-        assert!(product_info("中文").is_err());
-        for (value, expected) in [
-            ("", &b""[..]),
-            ("desk", &b"desk"[..]),
-            ("1234567890", &b"1234567890"[..]),
-            ("12345678901", &b"1234567890"[..]),
-            ("desk\0ignored", &b"desk"[..]),
-        ] {
-            let bytes = product_info(value).unwrap().map(|b| b as u8);
-            assert_eq!(&bytes[..expected.len()], expected);
-            assert!(bytes[expected.len()..].iter().all(|&b| b == 0));
-        }
-    }
 }
