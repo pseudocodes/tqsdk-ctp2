@@ -54,7 +54,9 @@ impl Display {
             // same peek as the winner. Keep the complete winning snapshot.
             if prev.revision == revision
                 && frame.is_none()
-                && (delta.get("state").is_none() || delta["state"] == "live")
+                && (delta.get("state").is_none()
+                    || delta["state"] == "live"
+                    || (delta["state"] == "disconnected" && delta.get("degraded").is_some()))
             {
                 prev.delta
                     .as_object_mut()

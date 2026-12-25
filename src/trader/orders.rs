@@ -1,17 +1,16 @@
 //! Validate a TqSdk future/option/spread order and construct the CTP 6.7.13 wire fields.
 use super::book::s;
 use crate::common::Config;
-use ctp2rs::{ffi::SetString, v1alpha1::CThostFtdcInputOrderField};
+use ctp2rs::{ffi::SetString, v1alpha1::*};
 use serde_json::Value;
-use std::os::raw::c_char;
 
-fn offset(value: &str) -> Result<c_char, String> {
-    Ok(match value {
-        "OPEN" => b'0',
-        "CLOSE" => b'1',
-        "CLOSETODAY" => b'3',
-        _ => return Err("invalid offset".into()),
-    } as _)
+pub(super) fn offset(value: &str) -> Option<TThostFtdcOffsetFlagType> {
+    match value {
+        "OPEN" => Some(THOST_FTDC_OF_Open),
+        "CLOSE" => Some(THOST_FTDC_OF_Close),
+        "CLOSETODAY" => Some(THOST_FTDC_OF_CloseToday),
+        _ => None,
+    }
 }
 
 pub fn legs(instrument: &str) -> Option<(&str, &str)> {
@@ -51,18 +50,18 @@ pub fn input(
         return Err("unsupported instrument class or spread identifier".into());
     }
     q.Direction = match s(p, "direction") {
-        "BUY" => b'0',
-        "SELL" => b'1',
+        "BUY" => THOST_FTDC_D_Buy,
+        "SELL" => THOST_FTDC_D_Sell,
         _ => return Err("invalid direction".into()),
-    } as _;
-    q.CombOffsetFlag[0] = offset(s(p, "offset"))?;
-    q.CombHedgeFlag[0] = b'1' as _;
+    };
+    q.CombOffsetFlag[0] = offset(s(p, "offset")).ok_or("invalid offset")?;
+    q.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
     if let Some(v) = p.get("offset_leg2") {
         if !combo || !matches!(ex, "SHFE" | "INE") {
             return Err("second-leg offset requires an SHFE/INE spread".into());
         }
-        q.CombOffsetFlag[1] = offset(v.as_str().unwrap_or(""))?;
-        q.CombHedgeFlag[1] = b'1' as _;
+        q.CombOffsetFlag[1] = offset(v.as_str().unwrap_or("")).ok_or("invalid offset")?;
+        q.CombHedgeFlag[1] = THOST_FTDC_HF_Speculation;
     }
     if let Some(v) = p.get("is_swap_order") {
         let swap = v.as_bool().ok_or("is_swap_order must be boolean")?;
@@ -85,18 +84,18 @@ pub fn input(
                 .as_f64()
                 .filter(|x| x.is_finite() && (combo || *x > 0.0))
                 .ok_or("invalid limit price")?;
-            b'2'
+            THOST_FTDC_OPT_LimitPrice
         }
         "ANY"
             if matches!(ex, "CZCE" | "DCE" | "GFEX")
                 && !(ex == "DCE" && matches!(class, "OPTION" | "FUTURE_OPTION")) =>
         {
-            b'1'
+            THOST_FTDC_OPT_AnyPrice
         }
-        "BEST" if ex == "CFFEX" => b'3',
-        "FIVELEVEL" if ex == "CFFEX" => b'G',
+        "BEST" if ex == "CFFEX" => THOST_FTDC_OPT_BestPrice,
+        "FIVELEVEL" if ex == "CFFEX" => THOST_FTDC_OPT_FiveLevelPrice,
         _ => return Err("unsupported price type for this instrument".into()),
-    } as _;
+    };
     let tc = s(p, "time_condition");
     let vc = s(p, "volume_condition");
     if (price_type != "LIMIT" && tc != "IOC")
@@ -106,9 +105,9 @@ pub fn input(
         return Err("unsupported order conditions".into());
     }
     (q.TimeCondition, q.VolumeCondition) = match (tc, vc) {
-        ("GFD", "ANY") => (b'3' as _, b'1' as _),
-        ("IOC", "ANY") => (b'1' as _, b'1' as _),
-        ("IOC", "ALL") => (b'1' as _, b'3' as _),
+        ("GFD", "ANY") => (THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV),
+        ("IOC", "ANY") => (THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV),
+        ("IOC", "ALL") => (THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV),
         _ => return Err("unsupported order conditions".into()),
     };
     q.VolumeTotalOriginal = p["volume"]
@@ -128,8 +127,8 @@ pub fn input(
     q.InstrumentID.set_str(ins);
     q.OrderRef.set_str(reference);
     q.RequestID = id;
-    q.ContingentCondition = b'1' as _;
-    q.ForceCloseReason = b'0' as _;
+    q.ContingentCondition = THOST_FTDC_CC_Immediately;
+    q.ForceCloseReason = THOST_FTDC_FCC_NotForceClose;
     Ok(q)
 }
 

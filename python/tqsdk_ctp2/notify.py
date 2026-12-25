@@ -70,10 +70,18 @@ class TradeNotifications:
         for oid, order in orders.items():
             status = raw[oid]["status"]
             if oid in self.submitted and oid not in self.acknowledged and oid not in self.rejected:
-                if order["exchange_order_id"] and status in ("0", "1", "3"):
+                # An IOC can go straight to a terminal callback. A fill or an
+                # accepted IOC confirms the insert even when the remainder expires.
+                submit = raw[oid].get("submit_status")
+                has_exchange_id = bool(order["exchange_order_id"])
+                filled = order["volume_left"] < order["volume_orign"]
+                ioc_end = order.get("time_condition") == "IOC" and status in ("2", "4", "5")
+                accepted = (filled or (has_exchange_id and status in ("0", "1", "3"))
+                            or (ioc_end and (has_exchange_id or submit == "accepted")))
+                if submit != "rejected" and accepted:
                     emit(328, "下单成功", oid, order, order["volume_orign"], order["limit_price"])
                     self.acknowledged.add(oid)
-                elif order["status"] == "FINISHED" and (not order["exchange_order_id"] or
+                elif order["status"] == "FINISHED" and (submit == "rejected" or not has_exchange_id or
                         (status == "5" and oid not in self.cancel_requests and order["volume_left"]>0)):
                     emit(330, "下单失败", oid, order, order["volume_orign"], order["limit_price"], "WARNING")
                     self.rejected.add(oid)

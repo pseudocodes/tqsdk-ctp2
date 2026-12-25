@@ -4,9 +4,12 @@ import json
 import math
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+from http.client import HTTPException
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from urllib.request import urlopen
 from uuid import uuid4
 
 from tqsdk import TqTimeoutError
@@ -20,6 +23,7 @@ from .md_bridge import MdBridge, synchronous
 _RULES = dict(SHFE="split", INE="split", CZCE="natural", DCE="trading",
               GFEX="trading", CFFEX="split")
 _CST = timezone(timedelta(hours=8))
+_HOLIDAY_URL = "https://files.shinnytech.com/shinny_chinese_holiday.json"
 
 
 def _number(v, name, low, high):
@@ -47,20 +51,36 @@ def _date(value):
     return datetime.strptime(str(value), "%Y%m%d").date()
 
 
+@lru_cache(maxsize=1)
+def _night_calendar(url, today):
+    """Build the shared night-open -> trading-day map for one Shanghai date."""
+    try:
+        with urlopen(url, timeout=30) as response:
+            rows = json.load(response)
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("expected a non-empty list of holiday dates")
+        holidays = {date.fromisoformat(day) for day in rows}
+    except (OSError, HTTPException, TypeError, ValueError) as exc:
+        raise Ctp2Error("cannot load CTP holiday calendar, check TQ_CHINESE_HOLIDAY_URL") from exc
+
+    # The holiday file covers whole years. Never project past the last year.
+    start = max(date(min(holidays).year, 1, 1), today - timedelta(days=14))
+    end = date(max(holidays).year, 12, 31)
+    sessions = {}
+    while start < end:
+        # Only a regular Friday can bridge a weekend. Never skip over a
+        # holiday to reach the next trading day, even when it falls on Monday.
+        if start.weekday() < 5 and start not in holidays:
+            day = start + timedelta(days=3 if start.weekday() == 4 else 1)
+            if day <= end and day not in holidays:
+                sessions[start.strftime("%Y%m%d")] = day.strftime("%Y%m%d")
+        start += timedelta(days=1)
+    return sessions
+
+
 def _load_calendar():
-    # The SDK's calendar contains trading days, not holiday-eve night permissions.
-    # Include ordinary next weekdays and Fri -> Mon only. Irregular sessions
-    # and historical playback can use a supplied map instead.
-    # No API instance is accessed from the executor. Clamp the range to
-    # the dates covered by the SDK (particularly around the turn of a year).
-    from tqsdk.calendar import _get_trading_calendar, _init_chinese_rest_days
-    first, last = _init_chinese_rest_days()
-    now = datetime.now(_CST).date()
-    dates = _get_trading_calendar(max(first, now - timedelta(days=14)), last)
-    days = [row.date.date() for row in dates.itertuples() if row.trading]
-    mapping = {a.strftime("%Y%m%d"): b.strftime("%Y%m%d") for a, b in zip(days, days[1:])
-               if (b - a).days == (3 if a.weekday() == 4 else 1)}
-    return mapping
+    url = os.getenv("TQ_CHINESE_HOLIDAY_URL", _HOLIDAY_URL)
+    return _night_calendar(url, datetime.now(_CST).date())
 
 
 def _ensure_calendar(bridge, deadline):
@@ -172,6 +192,7 @@ class _View:
                     _periods(api._data["quotes"][sym], "night") for sym in new):
                 _ensure_calendar(bridge, deadline)
         rows = {}
+        prototypes = {}
         for symbol in new:
             quote = api._data["quotes"][symbol]
             specs = {str(src._id): src._spec(symbol, quote) for src in self._sources}
@@ -181,13 +202,17 @@ class _View:
             for spec in specs.values():
                 spec["verified"] = verified
             rows[symbol] = {"revision": next(bridge.next_id), "specs": specs}
-            path = ["ctp2_md", self._kind, str(self._id), symbol]
-            self._refs[symbol] = _get_obj(api._data, path, Depth(symbol, quote))
+            prototypes[symbol] = Depth(symbol, quote)
         if new and time.monotonic() >= deadline:
             raise TqTimeoutError("CTP contract setup timed out")
+        # The hub validates the entire request before changing any route.
+        # Install references only after acceptance, before the first API pump.
         self._change(rows, True)
         guard = api._loop.create_future()
         try:
+            for symbol, prototype in prototypes.items():
+                path = ["ctp2_md", self._kind, str(self._id), symbol]
+                self._refs[symbol] = _get_obj(api._data, path, prototype)
             while True:
                 bridge.check()
                 status = self.native_status

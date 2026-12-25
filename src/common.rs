@@ -91,6 +91,11 @@ pub(crate) fn product_info(value: &str) -> Result<TThostFtdcProductInfoType, &'s
     Ok(field)
 }
 
+/// Preserve the single CTP flag byte when projecting it as a JSON character.
+pub(crate) fn ch(value: c_char) -> char {
+    char::from(value.to_ne_bytes()[0])
+}
+
 pub(crate) fn txt(bytes: &[c_char]) -> String {
     gb18030_cstr_i8_to_str(bytes)
         .map(|s| s.trim().to_owned())

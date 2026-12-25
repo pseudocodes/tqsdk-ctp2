@@ -1,5 +1,7 @@
 //! Live quantities and broker-query quantities have independent writers.
-use super::{turnover_consistent, valuation::Valuation, Rows};
+use super::{orders, turnover_consistent, valuation::Valuation, Rows};
+use crate::common::ch;
+use ctp2rs::v1alpha1::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -108,12 +110,23 @@ impl Book {
             .filter(|v| *v > 0 && *v <= 999_999_999_999)
             .ok_or("OrderRef exhausted")?;
         let r = self.max_ref.to_string();
-        let row = json!({"id":id,"front":self.front,"session":self.session,"reference":r,"sys_id":"","exchange":p["exchange_id"],
-          "instrument":p["instrument_id"],"direction":if s(p,"direction")=="BUY"{"0"}else{"1"},"offset":match s(p,"offset"){"OPEN"=>"0","CLOSETODAY"=>"3",_=>"1"},
-          "volume":p["volume"],"traded":0,"status":"a","price":p["limit_price"],"price_type":match s(p,"price_type"){"ANY"=>"1","BEST"=>"3","FIVELEVEL"=>"G",_=>"2"},
-          "offset2":match s(p,"offset_leg2"){"OPEN"=>"0","CLOSE"=>"1","CLOSETODAY"=>"3",_=>""},"swap":p["is_swap_order"]==true,
-          "time_condition":if s(p,"time_condition")=="IOC"{"1"}else{"3"},"volume_condition":if s(p,"volume_condition")=="ALL"{"3"}else{"1"},
-          "date":"","time":"","msg":"pending submission"});
+        // Pending rows use the same single-character fields as order callbacks.
+        let row = json!({
+            "id":id, "front":self.front, "session":self.session, "reference":r, "sys_id":"",
+            "exchange":p["exchange_id"], "instrument":p["instrument_id"],
+            "direction":ch(if s(p,"direction")=="BUY" {THOST_FTDC_D_Buy} else {THOST_FTDC_D_Sell}),
+            "offset":ch(orders::offset(s(p,"offset")).unwrap_or(THOST_FTDC_OF_Close)),
+            "offset2":orders::offset(s(p,"offset_leg2")).map(|v| ch(v).to_string()).unwrap_or_default(),
+            "swap":p["is_swap_order"]==true, "volume":p["volume"], "traded":0,
+            "status":ch(THOST_FTDC_OST_Unknown), "price":p["limit_price"],
+            "price_type":ch(match s(p,"price_type") {
+                "ANY"=>THOST_FTDC_OPT_AnyPrice, "BEST"=>THOST_FTDC_OPT_BestPrice,
+                "FIVELEVEL"=>THOST_FTDC_OPT_FiveLevelPrice, _=>THOST_FTDC_OPT_LimitPrice,
+            }),
+            "time_condition":ch(if s(p,"time_condition")=="IOC" {THOST_FTDC_TC_IOC} else {THOST_FTDC_TC_GFD}),
+            "volume_condition":ch(if s(p,"volume_condition")=="ALL" {THOST_FTDC_VC_CV} else {THOST_FTDC_VC_AV}),
+            "date":"", "time":"", "msg":"pending submission"
+        });
         self.aliases.insert(native_key(&row), id.to_owned());
         self.orders.insert(id.into(), row);
         Ok(r)
@@ -168,7 +181,7 @@ impl Book {
             return Err("order fills exceed original quantity".into());
         }
         if n(&row, "volume") > 0 && n(&row, "traded") == n(&row, "volume") {
-            row["status"] = json!("0");
+            row["status"] = json!(ch(THOST_FTDC_OST_AllTraded));
         }
         if terminal(&row) {
             self.cancel_pending.remove(&id);
@@ -190,7 +203,7 @@ impl Book {
         if let Some(o) = self.orders.get_mut(id) {
             o["msg"] = json!(reason);
             if !cancel && s(o, "sys_id").is_empty() && n(o, "traded") == 0 {
-                o["status"] = json!("4");
+                o["status"] = json!(ch(THOST_FTDC_OST_NoTradeNotQueueing));
             }
         }
     }
@@ -310,7 +323,7 @@ impl Book {
                 }
                 o["traded"] = json!(total);
                 if total == n(o, "volume") {
-                    o["status"] = json!("0");
+                    o["status"] = json!(ch(THOST_FTDC_OST_AllTraded));
                 }
             }
         }

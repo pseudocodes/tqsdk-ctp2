@@ -18,14 +18,16 @@ impl Tick {
     // Both transports supply UTC epoch microseconds. Calendar checks use
     // Shanghai local time. Night sessions may have an earlier action day.
     pub fn valid(&self, trading_day: u32) -> bool {
-        if self.day != trading_day
-            || self.us <= 0
-            || !(f64::EPSILON..1e20).contains(&self.price.abs())
-        {
+        self.day == trading_day
+            && (f64::EPSILON..1e20).contains(&self.price.abs())
+            && Self::valid_time(self.us, trading_day)
+    }
+
+    pub(crate) fn valid_time(us: i64, trading_day: u32) -> bool {
+        if us <= 0 {
             return false;
         }
-        let Some(local) = self
-            .us
+        let Some(local) = us
             .checked_add(8 * 3600 * 1_000_000)
             .and_then(DateTime::from_timestamp_micros)
         else {
@@ -97,6 +99,7 @@ pub(crate) struct Spec {
     dates: Dates,
     provisional: bool,
     allow_blank_day: bool,
+    allow_blank_night: bool,
     day: Vec<(u32, u32)>,
     night: Vec<(u32, u32)>,
     // Trading-date-only feeds index by settlement day. Other feeds index by
@@ -158,6 +161,7 @@ impl Spec {
             dates,
             provisional: exchange == "GFEX" && dates == Dates::Trading,
             allow_blank_day: matches!(exchange, "DCE" | "CFFEX"),
+            allow_blank_night: exchange == "DCE" && dates == Dates::Trading,
             czce: exchange == "CZCE",
             verified: data["verified"] == true,
             day: periods("day")?,
@@ -185,15 +189,23 @@ impl Spec {
         }
         let sec = t.num_seconds_from_midnight();
         let daytime = self.day.iter().any(|&(a, b)| (a..=b).contains(&sec));
-        // Some DCE and CFFEX day feeds omit TradingDay. Never infer from the
-        // host date, a different source, a malformed value or a night session.
+        // A blank TradingDay is usable only with this connection's login day.
+        // DCE night frames still need a unique trading-day -> night-open
+        // mapping below. ActionDay is not the natural date on those frames.
         let inferred = trading_day.is_empty();
-        let trading_day =
-            if inferred && self.allow_blank_day && daytime && code(action_day) == login_day {
-                action_day
+        let trading_day = if inferred {
+            let allowed = if daytime {
+                self.allow_blank_day
             } else {
-                date(trading_day)?
+                self.allow_blank_night
             };
+            if !allowed || code(action_day) != login_day {
+                return None;
+            }
+            action_day
+        } else {
+            date(trading_day)?
+        };
         let mut hit = None;
         if trading_day == action_day && daytime {
             hit = Some((trading_day, action_day));
@@ -202,9 +214,6 @@ impl Spec {
             for offset in [0, 86400] {
                 if !(a..=b).contains(&(sec + offset)) {
                     continue;
-                }
-                if inferred {
-                    return None;
                 }
                 let (start, day) = match self.dates {
                     Dates::Trading => {
@@ -432,19 +441,57 @@ mod tests {
     }
 
     #[test]
-    fn blank_trading_day_requires_day_session_and_matching_login() {
+    fn blank_trading_day_in_day_session_requires_matching_login() {
         for (ex, rule) in [("DCE", "trading"), ("CFFEX", "split")] {
             let s = spec(ex, rule);
             let d = "20190902";
             let expected = s.resolve(d, d, "14:43:01", 679, 20190902).unwrap();
             assert_eq!(s.resolve("", d, "14:43:01", 679, 20190902), Some(expected));
             assert!(s.resolve("", d, "14:43:01", 679, 20190903).is_none());
-            assert!(s.resolve("", d, "21:00:00", 0, 20190902).is_none());
             assert!(s.resolve("bad", d, "14:43:01", 0, 20190902).is_none());
         }
         assert!(spec("CZCE", "natural")
             .resolve("", "20190902", "14:43:01", 0, 20190902)
             .is_none());
+    }
+
+    #[test]
+    fn blank_night_trading_day_requires_dce_trading_rule_login_and_calendar() {
+        let d = "20190902";
+        let mut s = spec("DCE", "trading");
+        s.night = vec![(21 * 3600, 23 * 3600)];
+        for (time, ms, expected) in [
+            ("22:59:59", 880, "2019-08-30 22:59:59.880000"),
+            ("23:00:00", 30, "2019-08-30 23:00:00.030000"),
+        ] {
+            let resolved = s.resolve("", d, time, ms, 20190902).unwrap();
+            assert_eq!(Some(resolved), s.resolve(d, d, time, ms, 20190902));
+            assert_eq!(resolved.0, 20190902);
+            assert_eq!(datetime(resolved.1), expected);
+        }
+        for (day, action, time, login) in [
+            ("", d, "23:00:01", 20190902),
+            ("", d, "21:00:00", 20190830),
+            ("", "20190830", "21:00:00", 20190830),
+            ("", "", "21:00:00", 20190902),
+            ("bad", d, "21:00:00", 20190902),
+        ] {
+            assert!(s.resolve(day, action, time, 0, login).is_none());
+        }
+        for (ex, rule) in [
+            ("GFEX", "trading"),
+            ("CFFEX", "split"),
+            ("CZCE", "natural"),
+            ("SHFE", "split"),
+            ("DCE", "split"),
+            ("DCE", "natural"),
+        ] {
+            assert!(spec(ex, rule)
+                .resolve("", d, "21:00:00", 0, 20190902)
+                .is_none());
+        }
+        s.sessions.clear();
+        assert!(s.resolve("", d, "21:00:00", 0, 20190902).is_none());
     }
 
     #[test]

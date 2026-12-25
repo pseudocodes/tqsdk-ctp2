@@ -1,7 +1,7 @@
 //! CTP TraderApi implementation of the trader session driver.
 use super::{book, orders, queries, Driver, Phase, RowKind, SpiEvent};
 use crate::{
-    common::{txt, Config, FlowDir},
+    common::{ch, txt, Config, FlowDir},
     market,
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -9,14 +9,11 @@ use ctp2rs::{ffi::SetString, v1alpha1::*};
 use serde_json::{json, Value};
 use std::{cell::Cell, os::raw::c_char, path::Path, time::Instant};
 
-fn ch(x: c_char) -> String {
-    (x as u8 as char).to_string()
-}
 fn flag(x: c_char) -> String {
     if x == 0 {
         String::new()
     } else {
-        ch(x)
+        ch(x).to_string()
     }
 }
 fn err(e: Option<&CThostFtdcRspInfoField>) -> i32 {
@@ -27,11 +24,19 @@ fn num(x: f64) -> Option<f64> {
 }
 
 fn order_row(r: &CThostFtdcOrderField) -> Value {
+    let submit_status = if r.OrderSubmitStatus == THOST_FTDC_OSS_Accepted {
+        "accepted"
+    } else if r.OrderSubmitStatus == THOST_FTDC_OSS_InsertRejected {
+        "rejected"
+    } else {
+        ""
+    };
     json!({
         "exchange":txt(&r.ExchangeID),"instrument":txt(&r.InstrumentID),"sys_id":txt(&r.OrderSysID),
         "day":txt(&r.TradingDay),"front":r.FrontID,"session":r.SessionID,"reference":txt(&r.OrderRef),"direction":ch(r.Direction),
         "unit":txt(&r.InvestUnitID),"hedge":flag(r.CombHedgeFlag[0]),
         "offset":ch(r.CombOffsetFlag[0]),"offset2":ch(r.CombOffsetFlag[1]),"swap":r.IsSwapOrder != 0,"status":ch(r.OrderStatus),"price":num(r.LimitPrice),
+        "submit_status":submit_status,
         "volume":r.VolumeTotalOriginal,"left":r.VolumeTotal,"traded":r.VolumeTraded,
         "price_type":ch(r.OrderPriceType),"time_condition":ch(r.TimeCondition),"volume_condition":ch(r.VolumeCondition),
         "date":txt(&r.InsertDate),"time":txt(&r.InsertTime),"msg":txt(&r.StatusMsg)
@@ -55,7 +60,8 @@ impl Spi {
         broker.is_empty() || broker == self.broker
     }
     fn fee_scope_matches(&self, broker: &[c_char], range: c_char, investor: &[c_char]) -> bool {
-        self.broker_matches(broker) && (range as u8 != b'3' || txt(investor) == self.investor)
+        self.broker_matches(broker)
+            && (range != THOST_FTDC_IR_Single || txt(investor) == self.investor)
     }
     fn send(&self, e: SpiEvent) {
         let _ = self.events.send(e);
@@ -241,7 +247,7 @@ impl TraderSpi for Spi {
     ) {
         let row = row
             .filter(|r| {
-                r.HedgeFlag as u8 == b'1'
+                r.HedgeFlag == THOST_FTDC_HF_Speculation
                     && self.fee_scope_matches(&r.BrokerID, r.InvestorRange, &r.InvestorID)
             })
             .map(|r| queries::MarginRow {
@@ -313,7 +319,8 @@ impl TraderSpi for Spi {
         }).map(|r| json!({
             "exchange_id":txt(&r.ExchangeID),"instrument_id":txt(&r.InstrumentID),"comb_instrument_id":txt(&r.CombInstrumentID),
             "broker_id":txt(&r.BrokerID),"investor_id":txt(&r.InvestorID),
-            "direction":match r.Direction as u8 {b'0'=>Some("BUY"),b'1'=>Some("SELL"),_=>None},
+            "direction":if r.Direction == THOST_FTDC_D_Buy { Some("BUY") }
+                        else if r.Direction == THOST_FTDC_D_Sell { Some("SELL") } else { None },
             "hedge_flag":flag(r.HedgeFlag),"open_date":txt(&r.OpenDate),"trade_id":txt(&r.TradeID),
             "volume":r.Volume,"open_price":num(r.OpenPrice),"trading_day":txt(&r.TradingDay),
             "settlement_id":r.SettlementID,"trade_type":flag(r.TradeType),
@@ -423,7 +430,7 @@ impl Driver for Gateway<'_> {
         q.InvestorID.set_str(&self.cfg.user);
         q.ExchangeID.set_str(exchange);
         q.InstrumentID.set_str(instrument);
-        q.HedgeFlag = b'1' as _;
+        q.HedgeFlag = THOST_FTDC_HF_Speculation;
         self.trace_query("req_qry_instrument_margin_rate", id, || {
             self.api.req_qry_instrument_margin_rate(&mut q, id)
         })
@@ -455,7 +462,7 @@ impl Driver for Gateway<'_> {
         a.FrontID = n(o, "front") as _;
         a.SessionID = n(o, "session") as _;
         a.OrderRef.set_str(s(o, "reference"));
-        a.ActionFlag = b'0' as _;
+        a.ActionFlag = THOST_FTDC_AF_Delete;
         a.OrderActionRef = id;
         a.RequestID = id;
         Ok(self.api.req_order_action(&mut a, id))

@@ -168,6 +168,34 @@ BODIES = {
         spi->OnRspQryOrder(nullptr,nullptr,nRequestID,true);return 0;""",
     "ReqOrderInsert": """
         auto q=pInputOrder;
+        if (q->ContingentCondition != THOST_FTDC_CC_Immediately ||
+            q->ForceCloseReason != THOST_FTDC_FCC_NotForceClose) return -99;
+        if (!strcmp(q->InstrumentID,"a2705") && q->OrderPriceType == THOST_FTDC_OPT_LimitPrice) {
+            bool fok = q->VolumeCondition == THOST_FTDC_VC_CV;
+            if (q->TimeCondition != THOST_FTDC_TC_IOC || q->VolumeTotalOriginal != 2 ||
+                (!fok && q->VolumeCondition != THOST_FTDC_VC_AV) ||
+                q->MinVolume != (fok ? 2 : 1)) return -99;
+            CThostFtdcOrderField o{};
+            o.FrontID=1; o.SessionID=2; strcpy(o.OrderRef,q->OrderRef);
+            strcpy(o.ExchangeID,q->ExchangeID); strcpy(o.InstrumentID,q->InstrumentID);
+            strcpy(o.OrderSysID,q->OrderRef); o.Direction=q->Direction;
+            o.CombOffsetFlag[0]=q->CombOffsetFlag[0]; o.CombHedgeFlag[0]=q->CombHedgeFlag[0];
+            o.OrderPriceType=q->OrderPriceType; o.LimitPrice=q->LimitPrice;
+            o.TimeCondition=q->TimeCondition; o.VolumeCondition=q->VolumeCondition;
+            o.VolumeTotalOriginal=2; o.VolumeTraded=fok ? 0 : 1; o.VolumeTotal=2-o.VolumeTraded;
+            o.OrderSubmitStatus=q->LimitPrice==103 ? THOST_FTDC_OSS_InsertRejected : THOST_FTDC_OSS_Accepted;
+            o.OrderStatus=THOST_FTDC_OST_Canceled;
+            spi->OnRtnOrder(&o);  // No prior queueing report.
+            if (!fok) {
+                CThostFtdcTradeField t{};
+                strcpy(t.InstrumentID,q->InstrumentID); strcpy(t.ExchangeID,q->ExchangeID);
+                strcpy(t.TradeID,q->OrderRef); strcpy(t.OrderSysID,o.OrderSysID);
+                t.Direction=q->Direction; t.OffsetFlag=o.CombOffsetFlag[0]; t.HedgeFlag=o.CombHedgeFlag[0];
+                t.Volume=1; t.Price=q->LimitPrice;
+                spi->OnRtnTrade(&t);
+            }
+            return 0;
+        }
         if (!strcmp(q->InstrumentID,"m2705") && q->LimitPrice==101 && roundtrip<2) {
             if (q->VolumeTotalOriginal!=(roundtrip?1:3) || q->CombOffsetFlag[0]!=(roundtrip?'0':'1')
                 || q->Direction!=(roundtrip?'0':'1')) return -99;

@@ -69,6 +69,13 @@ extern "C" void source_disconnect(int i) {
     std::lock_guard<std::mutex> guard(lock);
     if (slots[i].sink) slots[i].sink->OnFrontDisconnected(0x1001);
 }
+// Source 3 withholds this contract's ACK until the test has queued its depth frames.
+extern "C" void acknowledge_if2703() {
+    std::lock_guard<std::mutex> guard(lock);
+    CThostFtdcSpecificInstrumentField item{};
+    strcpy(item.InstrumentID, "IF2703");
+    slots[3].sink->OnRspSubMarketData(&item, nullptr, 0, true);
+}
 class Fixture final : public CThostFtdcMdApi {
     Slot *slot = &slots[0];
     CThostFtdcMdSpi *spi = nullptr;
@@ -133,13 +140,20 @@ public:
         for (int i = 0; i < n; ++i) {
             const char *id = ids[i];
             assert(!strchr(id, '.'));
+            if (slot == &slots[3] && !strcmp(id, "IF2703")) continue;
             CThostFtdcSpecificInstrumentField item{};
             strcpy(item.InstrumentID,id);
             CThostFtdcRspInfoField err{};
             if (!strcmp(id,"SP m2701&m2705")) err.ErrorID = 42;
             // A frame may race the acknowledgement.
             if (!strcmp(id, "m2705")) send(*slot, id,"10:00:02",100,102,"20261211");
-            spi->OnRspSubMarketData(&item,&err,0,i+1 == n);
+            // Model a segmented response. The next segment can have no
+            // trailing marker, and the request ID stays zero throughout.
+            spi->OnRspSubMarketData(&item,&err,0,slot == &slots[3] ? i == 0 : i+1 == n);
+            if (!strcmp(id, "eg2705")) {
+                send(*slot, id,"22:59:59",880,102,slot == &slots[2] ? "" : "20261211");
+                continue;
+            }
             if (!strcmp(id, "IF2703") || !strcmp(id, "m2705") || err.ErrorID) continue;
             double price = !strncmp(id, "SP ",3) ? std::numeric_limits<double>::max() : 104;
             send(*slot, id,"10:00:02",101,price,"20261211");
@@ -152,7 +166,10 @@ public:
         for (int i=0;i<n;++i) {
             CThostFtdcSpecificInstrumentField item{};
             strcpy(item.InstrumentID, ids[i]);
-            spi->OnRspUnSubMarketData(&item,nullptr,0,i+1 == n);
+            // A segment can end with a duplicate of the previous response.
+            if (slot == &slots[3] && n > 1 && i == 0)
+                spi->OnRspUnSubMarketData(&item,nullptr,0,false);
+            spi->OnRspUnSubMarketData(&item,nullptr,0,slot == &slots[3] ? i == 0 : i+1 == n);
             send(*slot, ids[i],"14:00:00",0,999,"20261211");
         }
         return 0;

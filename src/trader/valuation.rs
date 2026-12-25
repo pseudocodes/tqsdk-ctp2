@@ -610,6 +610,11 @@ impl Valuation {
     }
 
     fn timed_quote(&mut self, symbol: &str, fields: &Value) {
+        let day = self
+            .prices
+            .as_ref()
+            .expect("dual-source prices enabled")
+            .day;
         if fields.is_null() || fields["reset"] == true {
             self.reset_source(symbol, Source::Quote);
         }
@@ -622,6 +627,19 @@ impl Valuation {
             if mult > 0. && mult < 1e20 {
                 p.quote.multiple = Some(mult);
             }
+            // A static or slower Quote can supply a missing settlement basis.
+            // It must never replace the selected price or rebase yesterday's lots.
+            let pre = number(fields, "pre_settlement");
+            if p.quote.pre_settlement.is_none()
+                && p.previous_value.is_none()
+                && pre > 0.
+                && pre < 1e20
+                && fields
+                    .get("timestamp_us")
+                    .is_none_or(|t| t.as_i64().is_some_and(|us| Tick::valid_time(us, day)))
+            {
+                p.quote.pre_settlement = Some(pre);
+            }
             self.pending_quotes.insert(symbol.to_owned());
         }
         if let Some(us) = fields["timestamp_us"].as_i64() {
@@ -629,7 +647,7 @@ impl Valuation {
                 symbol,
                 Source::Quote,
                 Tick {
-                    day: self.prices.as_ref().unwrap().day,
+                    day,
                     us,
                     price: number(fields, "last_price"),
                     pre_settlement: number(fields, "pre_settlement"),
@@ -693,6 +711,48 @@ mod tests {
         assert_eq!(funds["balance"], balance);
         assert_eq!(funds["available"], balance - 20.);
         assert_eq!(funds["margin"], 18.);
+    }
+
+    #[test]
+    fn option_settlement_is_independent_of_the_latest_price() {
+        for stamp in [None, Some(OPEN_US), Some(OPEN_US + 2_000_000)] {
+            let mut book = account();
+            let v = &mut book.valuation;
+            v.enable_timed_prices("20261211");
+            let mut best = ctp_tick(2000, 102.);
+            best.pre_settlement = f64::NAN;
+            v.price(SYMBOL, Source::Ctp, best);
+            v.timed_quote(SYMBOL, &json!({"ins_class":"OPTION", "volume_multiple":10}));
+            assert_eq!(
+                v.refresh_quotes().unwrap()["accounts"]["CNY"]["pre_option_market_value"],
+                0.
+            );
+            // Yesterday's day-session quote cannot set today's settlement basis.
+            v.timed_quote(
+                SYMBOL,
+                &json!({"timestamp_us":OPEN_US-86_400_000_000_i64,
+                                          "last_price":80, "pre_settlement":80}),
+            );
+            v.timed_quote(SYMBOL, &json!({"pre_settlement":-1}));
+            assert!(v.refresh_quotes().is_none());
+            let mut fields = json!({"pre_settlement":95});
+            if let Some(us) = stamp {
+                fields["timestamp_us"] = json!(us);
+                fields["last_price"] = json!(91);
+            }
+            v.timed_quote(SYMBOL, &fields);
+            let mark = v.refresh_quotes().unwrap();
+            assert_eq!(mark["positions"][SYMBOL]["last_price"], 102.);
+            assert_eq!(mark["accounts"]["CNY"]["pre_option_market_value"], 1900.);
+            v.timed_quote(
+                SYMBOL,
+                &json!({"timestamp_us": OPEN_US+3_000_000, "last_price":103,
+                                          "pre_settlement":99}),
+            );
+            let newer = v.refresh_quotes().unwrap();
+            assert_eq!(newer["accounts"]["CNY"]["pre_option_market_value"], 1900.);
+            assert_eq!(newer["positions"][SYMBOL]["last_price"], 103.);
+        }
     }
 
     #[test]

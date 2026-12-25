@@ -76,7 +76,35 @@ struct Stream {
     day_votes: Vec<(usize, Arc<Frame>)>,
     state: &'static str,
     degraded: bool,
+    last_error: String,
     last_issue: &'static str,
+}
+
+impl Stream {
+    // Recompute only on member transitions. A healthy source's next price
+    // must carry any errors still outstanding on the other sources.
+    fn refresh_health(&mut self) {
+        self.degraded = self.members.iter().any(|m| !m.warm);
+        self.state = if self.members.iter().all(|m| m.terminal) {
+            "error"
+        } else if self.head.is_none() {
+            "pending"
+        } else if self.members.iter().any(|m| m.warm) {
+            "live"
+        } else {
+            "disconnected"
+        };
+        self.last_error = self
+            .members
+            .iter()
+            .filter_map(|m| m.error.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+
+    fn health(&self) -> Value {
+        json!({"state":self.state,"degraded":self.degraded,"last_error":self.last_error})
+    }
 }
 
 struct Engine {
@@ -127,36 +155,16 @@ impl Engine {
         }
         let s = self.streams.get_mut(sym).unwrap();
         s.day_votes.retain(|(source, _)| *source != i);
-        s.members[i] = Member {
-            epoch,
-            warm: false,
-            terminal: phase == "error",
-            error: (!reason.is_empty()).then_some(reason),
-        };
-        s.degraded = true;
-        let state = if s.members.iter().all(|m| m.terminal) {
-            "error"
-        } else if s.members.iter().any(|m| m.warm) && s.head.is_some() {
-            "live"
-        } else if s.head.is_some() {
-            "disconnected"
-        } else {
-            "pending"
-        };
-        let msg = s
-            .members
-            .iter()
-            .filter_map(|m| m.error.as_deref())
-            .collect::<Vec<_>>()
-            .join(", ");
-        s.state = state;
-        self.output.publish(
-            self.options.id,
-            sym,
-            s.revision,
-            None,
-            json!({"state":state,"degraded":true,"last_error":msg}),
-        );
+        let member = &mut s.members[i];
+        member.epoch = epoch;
+        member.warm = false;
+        member.terminal = phase == "error";
+        if !reason.is_empty() {
+            member.error = Some(format!("{} ({reason})", self.names[i]));
+        }
+        s.refresh_health();
+        self.output
+            .publish(self.options.id, sym, s.revision, None, s.health());
     }
     fn event(&mut self, i: usize, m: Message, now: u64) {
         self.expire(now);
@@ -241,15 +249,13 @@ impl Engine {
         let opts = self.options;
         let s = self.streams.get_mut(sym).unwrap();
         let n = s.members.len();
-        let eligible = !held && s.day_votes.is_empty() && s.members.iter().all(|m| m.warm);
-        s.members[i] = Member {
-            epoch: f.epoch,
-            warm: true,
-            terminal: false,
-            error: None,
-        };
-        let degraded = s.members.iter().any(|m| !m.warm);
+        let eligible =
+            !held && !f.raw.pre_ack && s.day_votes.is_empty() && s.members.iter().all(|m| m.warm);
         let new_key = s.head.is_none_or(|(h, ..)| key.advances(h));
+        // Reconnect snapshots can restore health without moving the watermark.
+        // Neither a regression nor a different book at the same key is proof.
+        let recovered = !s.members[i].warm
+            && (new_key || s.head.is_some_and(|(h, _, _, b)| key == h && book == b));
         let mut publish = new_key;
         if new_key {
             if let Some((h, ..)) = s.head {
@@ -318,29 +324,37 @@ impl Engine {
         if publish {
             s.seq += 1;
             s.head = Some((key, i, f.epoch, book));
-            s.state = "live";
+        }
+        if recovered {
+            s.members[i] = Member {
+                epoch: f.epoch,
+                warm: true,
+                terminal: false,
+                error: None,
+            };
+            s.refresh_health();
+        }
+        if publish {
             self.output.publish(
                 opts.id,
                 sym,
                 s.revision,
                 Some(f.clone()),
                 json!({
-                "accepted_ns":now,"epoch":opts.id,"seq":s.seq,"degraded":degraded,
+                "accepted_ns":now,"epoch":opts.id,"seq":s.seq,"degraded":s.degraded,
+                "last_error":s.last_error,
                 "profile":if opts.five{"l5"}else{"l1"}}),
             );
-        } else if s.degraded != degraded && s.state == "live" {
-            self.output.publish(
-                opts.id,
-                sym,
-                s.revision,
-                None,
-                json!({"degraded":degraded,"last_error":""}),
-            );
+        } else if recovered {
+            self.output
+                .publish(opts.id, sym, s.revision, None, s.health());
         }
-        s.degraded = degraded;
         if let Some(bucket) = s.pending.get_mut(&key) {
             if now >= bucket.until {
                 s.stats.mark(now, n, i, "late");
+            } else if f.raw.pre_ack {
+                // Also exclude a pre-ACK frame joining another source's slice.
+                bucket.eligible = false;
             }
             bucket.observe(i, now, f.raw.callback_ns, book);
         } else if !new_key {
@@ -436,6 +450,7 @@ impl Group {
                 day_votes: Default::default(),
                 state: "pending",
                 degraded: true,
+                last_error: String::new(),
                 last_issue: "",
             },
         );
@@ -488,7 +503,7 @@ impl Group {
         let mut statuses = json!({});
         for (sym, s) in &e.streams {
             statuses[sym] = json!({"state":s.state,"seq":s.seq,"degraded":s.degraded,"last_issue":s.last_issue,
-                "pending":s.pending.len(),"revision":s.revision});
+                "last_error":s.last_error,"pending":s.pending.len(),"revision":s.revision});
         }
         let mut queues = json!({});
         for (name, p) in e.names.iter().zip(&self.inputs) {

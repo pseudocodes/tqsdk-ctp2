@@ -58,7 +58,10 @@ class MarketBridge:
             # Do not compare or replace prices here. A timestamp-only fragment
             # can timestamp a following price, never the previous price.
             if "datetime" in fields:
-                self._pending_time[symbol] = _timestamp_us(fields["datetime"])
+                if fields["datetime"] == "":
+                    self._pending_time.pop(symbol, None)  # Static metadata before the first tick.
+                else:
+                    self._pending_time[symbol] = _timestamp_us(fields["datetime"])
             delta = {}
             if fields.get("ins_class"):
                 delta["ins_class"] = fields["ins_class"]
@@ -66,10 +69,15 @@ class MarketBridge:
                 value = fields.get(key)
                 if type(value) in (int, float) and math.isfinite(value):
                     delta[key] = value
+            # Settlement metadata can arrive separately. Preserve its date
+            # for validation without consuming a timestamp for a later price.
+            stamp = self._pending_time.get(symbol)
+            if stamp is not None and ("last_price" in delta or "pre_settlement" in delta):
+                delta["timestamp_us"] = stamp
+            elif symbol in self._pending_time and stamp is None:
+                delta.pop("pre_settlement", None)
             if "last_price" in fields:
-                stamp = self._pending_time.pop(symbol, None)
-                if stamp is not None:
-                    delta["timestamp_us"] = stamp
+                self._pending_time.pop(symbol, None)
             return delta
         stamp = fields.get("datetime")
         if stamp:

@@ -125,6 +125,26 @@ def test_comma_separated_fronts_registered_in_order(offline_account_api):
     assert account.front_url == "tcp://offline:1,tcp://backup:2,tcp://backup:3"
 
 
+def test_terminal_ioc_callbacks_reach_tqnotify(offline_account_api):
+    api, account, _ = offline_account_api
+    notify = TqNotify(api)
+    for oid, advanced, price, expected in [
+        ("fok-expire", "FOK", 102, [328]),
+        ("fok-reject", "FOK", 103, [330]),
+        ("fak-partial", "FAK", 102, [328, 331]),
+    ]:
+        order = api.insert_order("DCE.a2705", "BUY", "OPEN", 2, limit_price=price,
+                                 advanced=advanced, order_id=oid, account=account)
+        deadline = time.time() + 5
+        codes = []
+        while order.status != "FINISHED" or len(codes) < len(expected):
+            assert api.wait_update(deadline=deadline) and time.time() < deadline, codes
+            codes.extend(n["code"] for n in notify.get_notifies() if n.get("order_id") == oid)
+        # TqNotify discovers unread IDs by set difference within each update.
+        assert Counter(codes) == Counter(expected)
+        assert order.volume_left == (1 if advanced == "FAK" else 2)
+
+
 def test_wait_update_marks_flat_and_reopen(offline_account_api, monkeypatch):
     api, account, feed = offline_account_api
     symbol = "DCE.m2705"

@@ -89,6 +89,17 @@ def test_quote_precision_and_no_python_price_selection():
     assert forwarder._quote(SYMBOL, {"volume_multiple": 10}) == {"volume_multiple": 10}
 
 
+def test_timed_settlement_metadata_preserves_time_without_consuming_it():
+    bridge = MarketBridge(None, timed=True)
+    assert bridge._quote(SYMBOL, {"datetime": "", "pre_settlement": 95}) == {"pre_settlement": 95}
+    assert bridge._quote(SYMBOL, {"datetime": "bad", "pre_settlement": 91}) == {}
+    assert bridge._quote(SYMBOL, {"datetime": "2026-12-11 10:00:02.100001"}) == {}
+    assert bridge._quote(SYMBOL, {"pre_settlement": 95}) == {
+        "pre_settlement": 95, "timestamp_us": 1_796_954_402_100_001}
+    assert bridge._quote(SYMBOL, {"last_price": 103}) == {
+        "last_price": 103, "timestamp_us": 1_796_954_402_100_001}
+
+
 def test_quote_fragments_and_reconnect():
     frames = []
     session = SimpleNamespace(feed_market=lambda packet: frames.append(json.loads(packet)[SYMBOL]))

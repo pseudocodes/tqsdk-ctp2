@@ -54,6 +54,9 @@ struct Shared {
     notified: bool,
     received: u64,
     coalesced: u64,
+    sub_acks: u64,
+    unsub_acks: u64,
+    partial_last: u64,
     mark_count: u64,
 }
 
@@ -209,6 +212,7 @@ impl Client {
         let rows = std::mem::take(&mut s.display);
         let status = json!({"phase":s.phase,"ready":s.phase=="ready","epoch":s.epoch,
           "trading_day":s.day,"last_error":s.error,"subscriptions":s.desired.len(),
+          "sub_acks":s.sub_acks,"unsub_acks":s.unsub_acks,"partial_last":s.partial_last,
           "login_response":s.login_response,"received":s.received,"coalesced":s.coalesced});
         drop(s);
         json!({"status":status,"rows":rows})
@@ -367,6 +371,7 @@ pub(crate) struct Stamped {
     pub row: Raw,
     pub callback_ns: u64,
     pub received_at_ns: u64,
+    pub pre_ack: bool,
 }
 
 enum Event {
@@ -453,6 +458,7 @@ impl MdSpi for Spi {
                 row: *r,
                 callback_ns,
                 received_at_ns,
+                pre_ack: false,
             })));
         }
     }
@@ -570,7 +576,10 @@ impl Connection<'_> {
                 if frames.len() >= 64 {
                     return Err("MD early frame limit exceeded".into());
                 }
-                frames.push(*frame);
+                frames.push(Stamped {
+                    pre_ack: true,
+                    ..*frame
+                });
             }
             return Ok(());
         };
@@ -690,36 +699,47 @@ impl Connection<'_> {
         Ok(())
     }
 
-    fn ack(&mut self, subscribe: bool, id: String, err: i32, last: bool) -> Result<(), String> {
+    // A single MdApi call can produce multiple bIsLast markers, even on a
+    // duplicate ID. Only the outstanding IDs of this direction close the batch.
+    fn ack(&mut self, subscribe: bool, id: String, err: i32, last: bool) -> Result<bool, String> {
         let Some(batch) = self.batch.as_mut().filter(|b| b.subscribe == subscribe) else {
-            return Ok(());
+            return Ok(false);
         };
-        if let Some(item) = batch.awaiting.remove(&id) {
-            if subscribe && err == 0 {
-                let early = batch.early.remove(&id);
-                let mut s = self.bus.inner.lock().unwrap();
-                if s.desired.get(&id) == Some(&item) {
-                    self.bus.state(&mut s, &item, "subscribed", "");
-                }
-                drop(s);
-                self.active.insert(id, Active { item, seq: 0 });
-                for row in early.iter().flatten() {
-                    self.depth(row)?;
-                }
-            } else if subscribe {
-                self.reject(&id, &item, &format!("MD subscribe ErrorID={err}"));
-            } else if err == 0 {
-                self.active.remove(&id);
-            } else {
-                return Err(format!("MD unsubscribe ErrorID={err}"));
+        let item = batch.awaiting.remove(&id);
+        let complete = batch.awaiting.is_empty();
+        if last && !complete {
+            self.bus.inner.lock().unwrap().partial_last += 1;
+        }
+        let Some(item) = item else {
+            if err != 0 {
+                return Err(format!("MD response ErrorID={err}"));
             }
-        } else if err != 0 {
-            return Err(format!("MD response ErrorID={err}"));
+            return Ok(false);
+        };
+        let early = batch.early.remove(&id);
+        if complete {
+            self.batch = None;
         }
-        if last && !self.batch.take().unwrap().awaiting.is_empty() {
-            return Err("MD incomplete subscription response".into());
+        if subscribe && err == 0 {
+            let mut s = self.bus.inner.lock().unwrap();
+            s.sub_acks += 1;
+            if s.desired.get(&id) == Some(&item) {
+                self.bus.state(&mut s, &item, "subscribed", "");
+            }
+            drop(s);
+            self.active.insert(id, Active { item, seq: 0 });
+            for row in early.iter().flatten() {
+                self.depth(row)?;
+            }
+        } else if subscribe {
+            self.reject(&id, &item, &format!("MD subscribe ErrorID={err}"));
+        } else if err == 0 {
+            self.active.remove(&id);
+            self.bus.inner.lock().unwrap().unsub_acks += 1;
+        } else {
+            return Err(format!("MD unsubscribe ErrorID={err}"));
         }
-        Ok(())
+        Ok(complete)
     }
 }
 
@@ -853,8 +873,7 @@ fn connect(
             Event::Disconnected(code) => return Err(format!("MD disconnected ({code})")),
             Event::Error(code) if code != 0 => return Err(format!("MD response ErrorID={code}")),
             Event::Ack(sub, id, err, last) if ready => {
-                conn.ack(sub, id, err, last)?;
-                reconcile = last;
+                reconcile = conn.ack(sub, id, err, last)?;
             }
             Event::Depth(row) if ready => conn.depth(&row)?,
             _ => (),
@@ -883,8 +902,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coalesced_marks_respect_snapshot_boundaries() {
+    fn offline_link() -> (Client, Link) {
         let config = Config {
             fronts: vec![],
             broker: "9999".into(),
@@ -898,7 +916,53 @@ mod tests {
             production: true,
             timeout: Duration::from_secs(2),
         };
-        let (reader, trader) = link(&config, vec![], PathBuf::new());
+        link(&config, vec![], PathBuf::new())
+    }
+
+    #[test]
+    fn partial_last_does_not_ack_missing_ids_or_extend_the_deadline() {
+        let (reader, link) = offline_link();
+        reader
+            .change(vec![("DCE.a2705".into(), 1), ("DCE.m2705".into(), 2)], true)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut conn = Connection {
+            bus: &link.bus,
+            day: 20261218,
+            active: BTreeMap::new(),
+            batch: Some(Batch {
+                subscribe: true,
+                awaiting: link.bus.inner.lock().unwrap().desired.clone(),
+                early: BTreeMap::new(),
+                deadline,
+            }),
+        };
+        for (sub, id) in [
+            (true, "a2705"),
+            (true, "a2705"),
+            (false, "m2705"),
+            (true, ""),
+            (true, "foreign"),
+        ] {
+            assert!(!conn.ack(sub, id.into(), 0, true).unwrap());
+            let batch = conn.batch.as_ref().unwrap();
+            assert_eq!(batch.deadline, deadline);
+            assert_eq!(batch.awaiting.len(), 1);
+            assert!(batch.awaiting.contains_key("m2705"));
+        }
+        // An explicit rejection resolves just that ID, even without bIsLast.
+        assert!(conn.ack(true, "m2705".into(), 42, false).unwrap());
+        assert!(conn.batch.is_none());
+        assert!(!conn.ack(true, "".into(), 0, true).unwrap());
+        let result = reader.drain();
+        assert_eq!(result["status"]["sub_acks"], 1);
+        assert_eq!(result["rows"]["DCE.a2705"]["state"], "subscribed");
+        assert_eq!(result["rows"]["DCE.m2705"]["state"], "error");
+    }
+
+    #[test]
+    fn coalesced_marks_respect_snapshot_boundaries() {
+        let (reader, trader) = offline_link();
         let (tx, rx) = crossbeam_channel::unbounded();
         trader
             .send_mark(

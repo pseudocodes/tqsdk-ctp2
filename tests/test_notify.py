@@ -1,3 +1,5 @@
+import pytest
+
 from tqsdk_ctp2.notify import TradeNotifications
 
 
@@ -38,3 +40,37 @@ def test_unknown_cancel_is_a_standard_warning():
                                             "reason":"unknown order id"}).values()))
     assert (note["type"],note["level"],note["code"])==("MESSAGE","WARNING",354)
     assert "missing" not in observer.cancel_requests
+
+
+@pytest.mark.parametrize("status,condition,filled,submit,expected", [
+    ("5", "ANY", 1, "", [328, 331]),  # FAK partial, no intermediate acknowledgement
+    ("2", "ANY", 1, "accepted", [328, 331]),
+    ("5", "ALL", 0, "", [328]),       # FOK expired without a fill
+    ("4", "ALL", 0, "accepted", [328]),
+    ("5", "ALL", 0, "rejected", [330]),
+])
+def test_ioc_terminal_report_without_intermediate_ack(status, condition, filled, submit, expected):
+    observer = TradeNotifications("offline")
+    observer.requested({"aid": "insert_order", "order_id": "o"})
+    raw = dict(id="o", session=7, status=status, submit_status=submit)
+    order = dict(exchange_id="DCE", instrument_id="m2705", direction="BUY", offset="OPEN",
+                 exchange_order_id="SYS", volume_orign=2, volume_left=2-filled, status="FINISHED",
+                 time_condition="IOC", volume_condition=condition, limit_price=100., last_msg="")
+    trades = {"t": dict(order, order_id="o", price=100., volume=filled)} if filled else {}
+    projected = dict(orders={"o": order}, trades=trades)
+    batch = dict(orders=[raw])
+    assert [n["code"] for n in observer.collect(batch, projected).values()] == expected
+    assert not observer.collect(batch, projected)
+
+
+def test_ioc_explicit_error_takes_precedence():
+    observer = TradeNotifications("offline")
+    observer.requested({"aid": "insert_order", "order_id": "o"})
+    order = dict(exchange_id="DCE", instrument_id="m2705", direction="BUY", offset="OPEN",
+                 exchange_order_id="", volume_orign=2, volume_left=2, status="FINISHED",
+                 time_condition="IOC", limit_price=100.)
+    batch = dict(orders=[dict(id="o", session=7, status="5", submit_status="rejected")],
+                 command_errors=[dict(order_id="o", code=42, cancel=False, reason="reject")])
+    projected = dict(orders={"o": order}, trades={})
+    assert [n["code"] for n in observer.collect(batch, projected).values()] == [42]
+    assert not observer.collect(batch, projected)

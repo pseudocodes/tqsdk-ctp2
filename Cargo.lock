@@ -71,9 +71,9 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "ctp2rs"
-version = "0.1.12-alpha.1"
+version = "0.2.1-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d438726fc1aa97c06aa206583da971726aa79853db912fb95ca31efbd1b1a537"
+checksum = "5d03b738f343bfafa7f7d4bc34003b3fba992a14436a41878034867cb4d91492"
 dependencies = [
  "Inflector",
  "encoding_rs",

@@ -594,6 +594,30 @@ mod account {
         b.publish()["live"]["SHFE.rb2701"].clone()
     }
     #[test]
+    fn pending_order_flags_remain_ctp_characters_in_json() {
+        let mut b = book();
+        b.insert_intent(&json!({
+            "order_id":"spread", "exchange_id":"SHFE", "instrument_id":"SP au2610&au2704",
+            "direction":"SELL", "offset":"OPEN", "offset_leg2":"CLOSETODAY",
+            "volume":2, "price_type":"LIMIT", "limit_price":1,
+            "time_condition":"IOC", "volume_condition":"ALL"
+        }))
+        .unwrap();
+        let pending = &b.orders["spread"];
+        for (field, expected) in [
+            ("direction", "1"),
+            ("offset", "0"),
+            ("offset2", "3"),
+            ("status", "a"),
+            ("price_type", "2"),
+            ("time_condition", "1"),
+            ("volume_condition", "3"),
+        ] {
+            assert_eq!(pending[field], expected, "{field}");
+        }
+    }
+
+    #[test]
     fn fills_before_order_and_older_order_reports_converge() {
         let mut b = book();
         b.initialize(rows(vec![row(0, 5)], vec![], vec![])).unwrap();

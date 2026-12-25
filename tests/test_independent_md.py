@@ -3,6 +3,7 @@ import ctypes
 import math
 import sys
 import time
+from datetime import date, datetime
 from types import ModuleType
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ import pytest
 from tqsdk import TqApi, TqAuth, TqMultiAccount, TqSim, TqTimeoutError
 from tqsdk.connect import TqConnect
 from tqsdk_ctp2 import Ctp2Error, TqCtp2, TqCtpMd, TqMdGroup, Depth
+from tqsdk_ctp2 import md as md_impl
 
 from vendor_fixture import build_md
 
@@ -18,6 +20,7 @@ SYMBOL = "DCE.m2705"
 OTHER = "DCE.a2705"
 CZCE = "CZCE.SR705"
 GFEX = "GFEX.si2705"
+QUIET = "CFFEX.IF2703"
 
 
 @pytest.fixture
@@ -29,6 +32,7 @@ def wire(tmp_path):
     lib.source_tick.argtypes = [i, s, s, i, d, s, s, i, d, d]
     lib.source_tick.restype = lib.source_disconnect.restype = None
     lib.source_disconnect.argtypes = [i]
+    lib.acknowledge_if2703.restype = None
     lib.source_count.argtypes = [i, i]
     return lib
 
@@ -52,7 +56,7 @@ def connect(monkeypatch):
                           price_tick=1, volume_multiple=10, commission=1, margin=30,
                           trading_time={"day": [["09:00:00", "15:00:00"]],
                                         "night": [["21:00:00", "23:00:00"]]})
-                  for s in (SYMBOL, OTHER, CZCE, GFEX, "CFFEX.IF2703", "DCE.SP m2701&m2705")}
+                  for s in (SYMBOL, OTHER, CZCE, GFEX, "CFFEX.IF2703", "DCE.eg2705", "DCE.SP m2701&m2705")}
         await replies.send({"aid": "rtn_data", "data": [
             {"mdhis_more_data": False, "quotes": quotes}]})
         async for request in requests:
@@ -185,6 +189,143 @@ def test_unavailable_member_and_batch_rollback(connect, wire):
         assert api.get_account().balance == 1e7
         g.detach()
         assert api.get_quote(SYMBOL).last_price == 100
+
+
+def test_setup_failure_does_not_register_phantom_depth(connect, wire):
+    with connect(TqSim()) as api:
+        md = TqCtpMd("offline", "example", "9999", "tcp://source1:1", name="bad-calendar",
+                     md_library_path=wire._name,
+                     night_sessions={"20261210": "20261214", "20261211": "20261214"}).attach(api)
+        old = md.sub_market_data(CZCE, timeout=3)
+        with pytest.raises(ValueError, match="ambiguous night calendar"):
+            md.sub_market_data([CZCE, SYMBOL, OTHER], timeout=3)
+        assert md.get_depth(CZCE) is old and old.state == "live"
+        assert md.native_status["subscriptions"] == 1
+        for symbol in (SYMBOL, OTHER):
+            with pytest.raises(KeyError):
+                md.get_depth(symbol)
+
+
+def test_first_frame_timeout_retains_terminal_reference_for_retry(connect, wire):
+    with connect(TqSim()) as api:
+        md = source(wire, 1).attach(api)
+        with pytest.raises(TqTimeoutError, match="first frame"):
+            md.sub_market_data(QUIET, timeout=.3)
+        old = md.get_depth(QUIET)
+        until(lambda: old.state == "unsubscribed", api)
+        until(lambda: md.native_status["unsub_acks"] == 1)
+        assert md.native_status["subscriptions"] == 0
+        api._loop.call_later(.1, lambda: tick(wire, 1, 100, 130, symbol=QUIET))
+        assert md.sub_market_data(QUIET, timeout=3) is old
+        assert old.state == "live" and old.volume == 130
+
+
+def _subscribe_quiet(api, group, wire):
+    # Wait for the wire to exist before sending the first snapshot.
+    def first():
+        if not all(wire.source_count(i, 1) for i in group_ids):
+            api._loop.call_later(.01, first)
+            return
+        for i in group_ids:
+            if i != 3:  # S3 is controlled by acknowledge_if2703().
+                tick(wire, i, 100, 130, symbol=QUIET)
+    group_ids = [int(src.name[1:]) for src in group.sources]
+    api._loop.call_soon(first)
+    return group.sub_market_data(QUIET, timeout=3)
+
+
+def test_all_sources_recover_only_on_matching_or_newer_depth(connect, wire):
+    with connect(TqSim()) as api:
+        a, b = source(wire, 1), source(wire, 2)
+        g = TqMdGroup([a, b], name="recovery").attach(api)
+        depth = _subscribe_quiet(api, g, wire)
+        until(lambda: not depth.degraded, api)
+        original = depth.seq, depth.source, depth.callback_ns, depth.accepted_ns
+        for i in (1, 2):
+            wire.source_disconnect(i)
+        until(lambda: depth.state == "disconnected", api)
+        until(lambda: all(s.native_status["sub_acks"] == 2 for s in (a, b)), api)
+        # A stale frame and a same-key conflict cannot prove recovery.
+        tick(wire, 1, 90, 129, symbol=QUIET)
+        tick(wire, 2, 100, 130, symbol=QUIET, ask=106)
+        until(lambda: g.get_latency_stats(QUIET)["sources"]["S2"]["diagnostics"].get("conflict"), api)
+        state = g.native_status["symbols"][QUIET]
+        assert state["state"] == "disconnected" and state["degraded"]
+        tick(wire, 1, 100, 130, symbol=QUIET)
+        until(lambda: depth.state == "live", api)
+        assert depth.degraded
+        tick(wire, 2, 100, 130, symbol=QUIET)
+        until(lambda: not depth.degraded, api)
+        assert not depth.last_error
+        assert (depth.seq, depth.source, depth.callback_ns, depth.accepted_ns) == original
+        assert g.sub_market_data(QUIET, timeout=.3) is depth
+        tick(wire, 2, 200, 131, symbol=QUIET)
+        until(lambda: depth.seq == original[0] + 1, api)
+        assert depth.volume == 131 and depth.source == "S2"
+
+
+def test_recovery_preserves_undrained_winning_depth(connect, wire):
+    with connect(TqSim()) as api:
+        a, b = source(wire, 1), source(wire, 2)
+        group = TqMdGroup([a, b], name="paused").attach(api)
+        depth = _subscribe_quiet(api, group, wire)
+        until(lambda: not depth.degraded, api)
+
+        def status():
+            return group.native_status["symbols"][QUIET]
+
+        # Do not pump Python between the winning frame and the two recoveries.
+        tick(wire, 1, 200, 131, symbol=QUIET)
+        until(lambda: status()["seq"] == 2)
+        for i in (1, 2):
+            wire.source_disconnect(i)
+        until(lambda: status()["state"] == "disconnected")
+        until(lambda: all(s.native_status["sub_acks"] == 2 for s in (a, b)))
+        for i in (2, 1):
+            tick(wire, i, 200, 131, symbol=QUIET)
+        until(lambda: not status()["degraded"])
+        assert depth.seq == 1
+        until(lambda: depth.seq == 2, api)
+        assert depth.state == "live" and not depth.degraded
+        assert depth.source == "S1" and depth.source_epoch == 1 and depth.volume == 131
+
+
+def test_group_error_survives_prices_and_partial_recovery(connect, wire):
+    with connect(TqSim()) as api:
+        a, b, denied = [source(wire, i) for i in (1, 2, 4)]
+        g = TqMdGroup([a, b, denied], name="health").attach(api)
+        d = g.sub_market_data(SYMBOL, timeout=3)
+        until(lambda: "ErrorID=3" in d.last_error, api)
+        tick(wire, 1, 100, 124)
+        until(lambda: d.volume == 124, api)
+        assert d.degraded and "ErrorID=3" in d.last_error
+        wire.source_disconnect(2)
+        until(lambda: "disconnected" in d.last_error, api)
+        assert "ErrorID=3" in d.last_error
+        until(lambda: b.native_status["sub_acks"] == 2, api)
+        tick(wire, 2, 100, 124)
+        until(lambda: "disconnected" not in d.last_error, api)
+        assert d.degraded and "ErrorID=3" in d.last_error and d.seq == 2
+
+
+def test_multiple_pre_ack_frames_never_rank(connect, wire):
+    with connect(TqSim()) as api:
+        a, b = source(wire, 1), source(wire, 3, capture_capacity=8)
+        g = TqMdGroup([a, b], name="early", match_window_ms=250).attach(api)
+        depth = _subscribe_quiet(api, g, wire)
+        for ms, volume in [(100, 130), (200, 131)]:
+            tick(wire, 3, ms, volume, symbol=QUIET)
+        assert not b.read_frames().rows and b.native_status["sub_acks"] == 0
+        wire.acknowledge_if2703()
+        until(lambda: depth.volume == 131, api)
+        assert depth.source == "S3" and not depth.degraded
+        assert depth.callback_ns == b.read_frames().rows[-1].callback_ns
+        tick(wire, 1, 200, 131, symbol=QUIET)
+        for i in (1, 3):
+            tick(wire, i, 300, 132, symbol=QUIET)
+        until(lambda: g.get_latency_stats(QUIET)["closed"] == 3)
+        assert [s.status for s in g.read_slices(QUIET).rows] == ["ineligible", "ineligible", "matched"]
+        assert g.get_latency_stats(QUIET)["matched"] == 1
 
 
 def test_czce_same_second_and_gfex_night(connect, wire):
@@ -325,6 +466,85 @@ def test_unusable_md_only_affects_that_view(connect, tmp_path):
         assert not api.get_order()
         md.detach()
         md.detach()
+
+
+def test_segmented_sub_and_unsub_wait_for_each_instrument(connect, wire):
+    with connect(TqSim()) as api:
+        md = source(wire, 3).attach(api)
+        # The second ID has a depth callback before its ACK, after bIsLast.
+        refs = md.sub_market_data([OTHER, SYMBOL], timeout=3)
+        assert [d.last_price for d in refs] == [104, 102]
+        assert md.native_status["sub_acks"] == 2
+        md.unsub_market_data([OTHER, SYMBOL])
+        until(lambda: md.native_status["unsub_acks"] == 2)
+        assert md.native_status["partial_last"] == 2
+        assert md.sub_market_data(SYMBOL, timeout=3).last_price == 102
+        assert md.native_status["epoch"] == wire.source_count(3, 0) == 1
+        assert wire.source_count(3, 4) == 2
+
+
+def test_night_calendar_boundaries_and_cache(tmp_path):
+    path = tmp_path / "holidays.json"
+    path.write_text('["2026-01-01", "2026-12-28", "2027-01-01"]')
+    today = date(2026, 12, 24)
+    with patch.object(md_impl, "urlopen", wraps=md_impl.urlopen) as read:
+        sessions = md_impl._night_calendar(path.as_uri(), today)
+        assert md_impl._night_calendar(path.as_uri(), today) == sessions
+        assert read.call_count == 1
+        tomorrow = md_impl._night_calendar(path.as_uri(), date(2026, 12, 25))
+        assert read.call_count == 2
+    assert min(sessions) == "20261210" and min(tomorrow) == "20261211"
+    assert sessions["20261211"] == "20261214"
+    assert sessions["20261230"] == "20261231"
+    assert sessions["20270104"] == "20270105"
+    # Weekend, Friday before a Monday holiday, holiday, year end and coverage limit.
+    for day in ("20261212", "20261225", "20261228", "20261231", "20270101", "20271231"):
+        assert day not in sessions
+    assert max(sessions.values()) == "20271231"
+
+
+def test_bad_holiday_calendar_is_not_cached(tmp_path):
+    path = tmp_path / "holidays.json"
+    today = date(2026, 12, 11)
+    for payload in (None, "invalid JSON", "[]", "{}", "[null]", '["2026-02-30"]'):
+        if payload is not None:
+            path.write_text(payload)
+        with pytest.raises(Ctp2Error, match="TQ_CHINESE_HOLIDAY_URL"):
+            md_impl._night_calendar(path.as_uri(), today)
+    path.write_text('["2026-01-01"]')
+    assert md_impl._night_calendar(path.as_uri(), today)["20261211"] == "20261214"
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_blank_dce_night_keeps_raw_day_and_matches_peer(connect, wire, monkeypatch, tmp_path, automatic):
+    symbol = "DCE.eg2705"
+    path = tmp_path / "holidays.json"
+    if automatic:
+        path.write_text('["2026-01-01"]')
+    monkeypatch.setenv("TQ_CHINESE_HOLIDAY_URL", path.as_uri())
+    monkeypatch.setitem(sys.modules, "tqsdk.calendar", None)
+    sessions = None if automatic else {"20261210": "20261211"}
+    feeds = [TqCtpMd("offline", "example", "9999", f"tcp://source{i}:1", name=f"S{i}",
+                     md_library_path=wire._name, night_sessions=sessions,
+                     capture_capacity=8) for i in (1, 2)]
+    with connect(TqSim()) as api:
+        group = TqMdGroup(feeds, name="night", match_window_ms=200).attach(api)
+        with patch.object(md_impl, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 11, tzinfo=md_impl._CST)
+            depth = group.sub_market_data(symbol, timeout=3)
+        until(lambda: not depth.degraded, api)
+        raw = feeds[1].read_frames().rows[0]
+        assert raw.trading_day == "" and raw.session_day_inferred
+        assert raw.action_day == raw.session_day == depth.session_day == "20261211"
+        assert raw.event_date == "20261210" and raw.datetime == "2026-12-10 22:59:59.880000"
+        tick(wire, 2, 30, 124, symbol=symbol, stamp="23:00:00", day="")
+        until(lambda: depth.volume == 124, api)
+        assert depth.source == "S2" and depth.trading_day == "" and depth.session_day_inferred
+        assert depth.datetime == "2026-12-10 23:00:00.030000"
+        tick(wire, 1, 30, 124, symbol=symbol, stamp="23:00:00")
+        until(lambda: group.get_latency_stats(symbol)["matched"] == 1)
+        assert group.read_slices(symbol).rows[-1].missing_sources == []
+        assert depth.seq == 2
 
 
 def test_blank_md_password_and_missing_daytime_trading_day(connect, wire):

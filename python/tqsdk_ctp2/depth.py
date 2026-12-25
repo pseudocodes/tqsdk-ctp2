@@ -114,14 +114,13 @@ def sub_market_data(api, symbols, account=None, *, timeout=30):
     new = [sym for sym in unique if sym not in acct._md_requested]
     if new:
         _ensure(api, new, deadline)
-    refs = {}
-    for sym in unique:
-        refs[sym] = _get_obj(api._data, ["ctp2_depth", acct._account_key, sym],
-                             Depth(sym, api._data["quotes"][sym]))
+    prototypes = {sym: Depth(sym, api._data["quotes"][sym]) for sym in unique}
     added = {sym: next(acct._md_tokens) for sym in new}
     _change(acct, added, True)
     guard = api._loop.create_future()
     try:
+        refs = {sym: _get_obj(api._data, ["ctp2_depth", acct._account_key, sym], prototype)
+                for sym, prototype in prototypes.items()}
         while True:
             status = acct.native_status["md"]
             if status["phase"] == "error":

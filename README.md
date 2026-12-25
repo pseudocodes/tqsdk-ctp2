@@ -216,7 +216,7 @@ print("并列", stats["ties"], "次")
 | --- | --- |
 | `attach(api)`、`detach()` | 单源和组都支持。退出 `with TqApi(...)` 时自动清理。一个源同时最多属于一个活动组 |
 | `sub_market_data(symbols)`、`unsub_market_data(symbols)` | 单源和组可分别订阅同一合约，退订其中一个不影响另一个 |
-| `get_depth(symbol)` | 读取已创建的活引用，未订阅过的合约抛 `KeyError` |
+| `get_depth(symbol)` | 读取已创建的活引用。未订阅过或首次提交前校验失败的合约抛 `KeyError`。已提交后首帧超时会保留引用，重订时复用 |
 | `md_a.read_frames()` | 读取 A 合并展示前的有效帧。创建源时需设置 `capture_capacity` 为 1–65536，默认 0 表示关闭记录 |
 | `group.read_slices(symbol)` | 读取已结算切片的明细。与 `read_frames()` 分别维护游标 |
 | `group.get_latency_stats(symbol, window=300)` | 查询最近 1–300 秒。`coverage` 是匹配率，`win_rate` 是独赢率，`p95_lag_us` 是相对落后的近似 95 分位数 |
@@ -231,8 +231,9 @@ print("并列", stats["ties"], "次")
 - 在同步代码中调用挂载、订退和柜台查询。不要在正在执行的协程中嵌套调用 `wait_update()`。不支持回测或在 `api.copy()` 副本上挂载独立行情。
 - 单个合约返回 `Depth`，非空列表或元组按输入顺序返回引用列表。重复订阅复用对象。订阅默认等 30 秒，组内有一路可用即可返回该合约首帧。超时抛 `TqTimeoutError`，批量失败仅回滚本次新增订阅。
 - 退订或断线后对象可能保留最后一帧，读取前检查 `state == "live"`。`seq` 可跳号，不能用它判断链路丢包。行情重连后自动恢复仍有效的订阅。
+- 组重连后，若快照与断线前最后一帧一致，`state` 可以恢复为 `live`，`seq` 和原回调时间保持不变。用 `degraded` 和 `last_error` 查看其余来源是否恢复。
 - **一个源配置多个地址只用于连接切换。** 并行测速要创建多个不同名称的源。`TqMultiAccount` 下查询、交易和账户行情要传 `account=acct`。
-- 独立行情的 `trading_day`、`action_day` 是前置原值，`session_day`、`event_date` 是还原后的交易日和自然日。`update_millisec` 保留原值，郑商所同秒内可能有多帧，判断更新请用 `seq`。
+- 独立行情的 `trading_day`、`action_day` 保留前置原值。按交易日处理数据时用 `session_day`，按自然日用 `event_date`。部分大商所行情的 `trading_day` 为空，成功推断归属后 `session_day_inferred` 为真。`update_millisec` 保留原值，郑商所同秒内可能有多帧，判断更新请用 `seq`。
 
 ### 账户参数
 
@@ -246,6 +247,10 @@ print("并列", stats["ties"], "次")
 | `production_mode`、`user_product_info` | 前者默认 `True`，实际柜台环境由前置和账号决定。后者为可选 ASCII 产品标识，最多写入 10 字节 |
 | `night_sessions` | 独立源可传 `{"20261211": "20261214"}`，明确指定夜盘起始日与归属交易日，替代自动日历。广期所夜盘日期规则仍待实盘核验 |
 
+独立源首次订阅有夜盘的合约时，默认读取[天勤节假日文件](https://files.shinnytech.com/shinny_chinese_holiday.json)。可将环境变量 `TQ_CHINESE_HOLIDAY_URL` 设为自备文件的地址，例如 `file:///data/holidays.json`。文件应包含所覆盖年份的全部休市日，格式为 `YYYY-MM-DD` 字符串组成的 JSON 数组。显式传入 `night_sessions` 的源跳过自动日历。
+
+TqSdk 也会读取这个环境变量。如果同一进程还要调用 `api.get_trading_calendar()`，请使用 HTTP 或 HTTPS 地址，TqSdk 3.10.6 的下载器不支持 `file://`。
+
 ### 交易与通知
 
 使用原生 `api.insert_order()`、`api.cancel_order()`、`api.get_order()` 和 `api.get_trade()`。在快速开始的循环内观察已有订单即可验证回报。
@@ -257,6 +262,7 @@ for order in api.get_order(account=acct).values():
 ```
 
 - `FINISHED` 表示委托结束，也可能是撤单或拒单。结合 `volume_orign`、`volume_left`、`last_msg` 和成交记录判断。提交撤单后仍需等回报。
+- FAK 部分成交后自动撤余、FOK 未成交自动撤单时，已获受理的订单会收到 328 确认。328 不代表成交，实际成交见 331 或 `get_trade()`。329 只用于主动撤单成功。
 - 期货和期权支持投机报单。普通限价单当日有效，`advanced` 可选 `FAK` 或 `FOK`，郑商所期货不支持 FOK。市价单只支持郑商所、大商所和广期所的相应合约，大商所期权除外。中金所可使用 `limit_price="BEST"` 或 `"FIVELEVEL"`，不支持与 FOK 组合。
 - 持仓按实时报价动态估值，手续费、保证金和已实现盈亏以柜台查询为准。`ctp_balance` 包含期权净市值，可能与 `balance` 不同。净仓为零仍可能同时持有多仓和空仓。
 - `TqNotify(api)` 可读取本会话的交易通知。历史成交用 `get_trade()` 查询。交易断线后请重新建立会话并核对持仓和委托，策略订单 ID 不跨进程持久化。
@@ -305,7 +311,7 @@ except Ctp2Error as exc:
 | 现象 | 先检查什么 |
 | --- | --- |
 | 无法导入 `TqCtpMd` 或 `TqMdGroup` | 用 `python -m pip show tqsdk-ctp2` 检查安装路径和版本。若安装的版本缺少接口，可从仓库根目录执行 `python -m pip install .` |
-| 订阅超时或价格不动 | 检查前置、行情授权、合约和交易时段。查看 `md.native_status`、`group.native_status` 或 `acct.native_status["md"]` |
+| 订阅超时或价格不动 | 检查前置、行情授权、合约和交易时段。对比订退前后 `md.native_status` 的 `sub_acks`、`unsub_acks` 和 `received`。即使前置已确认，休市合约也可能没有首帧 |
 | 组有报价但可比切片为 0 | 查看 `depth.degraded`、`md_a.native_status` 和 `md_b.native_status`。一路就能提供盘口，测速需要两路都收到可比行情 |
 | 成交后手数变了，金额还没变 | 手数先更新，持仓成本和资金分别等待柜台复查。查看 `pending_trade_costs`、`position_generation` 和 `funding_generation` |
 | 估值缺失或下单受限 | 查看 `acct.native_status` 的 `missing_quotes`、`position_discrepancies` 和 `blocked_symbols`。核对柜台记录，受限合约仍可撤单 |
