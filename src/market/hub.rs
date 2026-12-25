@@ -100,6 +100,7 @@ impl Display {
 
 struct Route {
     wire: u64,
+    ack_epoch: Option<u64>,
     spec: Arc<Spec>,
     raw: Option<(u64, u64, u64)>, // revision, callback barrier, public sequence
     group: Option<(u64, u64, Input, Arc<Spec>)>,
@@ -126,22 +127,26 @@ impl Port {
     pub fn overflow(&self) {
         self.overflow.fetch_add(1, Ordering::Relaxed);
     }
+    fn raw_state(&self, sym: &str, rev: u64, epoch: u64, state: &str, message: &str) {
+        self.output.publish(
+            self.id,
+            sym,
+            rev,
+            None,
+            json!({"state":state,"epoch":epoch,"last_error":message}),
+        );
+    }
     pub fn state(&self, sym: &str, wire: u64, epoch: u64, state: &'static str, message: &str) {
         let mut routes = self.routes.lock().unwrap();
         let Some(r) = routes.get_mut(sym).filter(|r| r.wire == wire) else {
             return;
         };
+        r.ack_epoch = (state == "subscribed").then_some(epoch);
         if state == "error" {
             r.error = Some(message.to_string());
         }
         if let Some((rev, _, _)) = r.raw {
-            self.output.publish(
-                self.id,
-                sym,
-                rev,
-                None,
-                json!({"state":state,"epoch":epoch,"last_error":message}),
-            );
+            self.raw_state(sym, rev, epoch, state, message);
         }
         if let Some((rev, _, input, _)) = &r.group {
             input.send(sym, *rev, Event::State(epoch, state, message.to_string()));
@@ -216,6 +221,7 @@ impl Source {
                         wire.push((sym.clone(), *rev));
                         Route {
                             wire: *rev,
+                            ack_epoch: None,
                             spec: spec.clone(),
                             raw: None,
                             group: None,
@@ -223,11 +229,20 @@ impl Source {
                             error: None,
                         }
                     });
+                    // Joining an existing wire needs its current ACK, never a
+                    // cached quote. Notify only the new view under the route lock
+                    // so a fresh frame cannot be overwritten by the replayed ACK.
                     if let Some(tx) = input {
                         r.group = Some((*rev, barrier, tx.clone(), spec.clone()));
+                        if let Some(epoch) = r.ack_epoch {
+                            tx.send(sym, *rev, Event::State(epoch, "subscribed", String::new()));
+                        }
                     } else {
                         r.spec = spec.clone();
                         r.raw = Some((*rev, barrier, 0));
+                        if let Some(epoch) = r.ack_epoch {
+                            self.port.raw_state(sym, *rev, epoch, "subscribed", "");
+                        }
                     }
                     if let Some(reason) = &r.error {
                         errors.push((sym.clone(), r.wire, reason.clone()));
@@ -515,12 +530,16 @@ impl NativeMdHub {
             status["overflow"] = json!(s.port.overflow.load(Ordering::Relaxed));
             status
         } else if let Some(g) = reg.groups.get(&id) {
-            let mut v = g.status();
-            let healthy = g
+            let epochs: Vec<_> = g
                 .ids
                 .iter()
-                .filter(|i| reg.sources[i].client.progress().0)
-                .count();
+                .map(|id| {
+                    let (ready, epoch, _) = reg.sources[id].client.progress();
+                    ready.then_some(epoch)
+                })
+                .collect();
+            let healthy = epochs.iter().flatten().count();
+            let mut v = g.status(&epochs);
             v["ready"] = json!(healthy > 0);
             v["degraded"] = json!(healthy < g.ids.len());
             v["phase"] = json!(if healthy > 0 { "ready" } else { "unavailable" });

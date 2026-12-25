@@ -55,6 +55,7 @@ impl Input {
 
 struct Member {
     epoch: u64,
+    subscribed: bool,
     warm: bool,
     error: Option<String>,
     terminal: bool,
@@ -88,7 +89,11 @@ impl Stream {
         self.state = if self.members.iter().all(|m| m.terminal) {
             "error"
         } else if self.head.is_none() {
-            "pending"
+            if self.members.iter().any(|m| m.subscribed) {
+                "subscribed"
+            } else {
+                "pending"
+            }
         } else if self.members.iter().any(|m| m.warm) {
             "live"
         } else {
@@ -157,6 +162,7 @@ impl Engine {
         s.day_votes.retain(|(source, _)| *source != i);
         let member = &mut s.members[i];
         member.epoch = epoch;
+        member.subscribed = phase == "subscribed";
         member.warm = false;
         member.terminal = phase == "error";
         if !reason.is_empty() {
@@ -328,6 +334,7 @@ impl Engine {
         if recovered {
             s.members[i] = Member {
                 epoch: f.epoch,
+                subscribed: true,
                 warm: true,
                 terminal: false,
                 error: None,
@@ -439,6 +446,7 @@ impl Group {
                 members: (0..n)
                     .map(|_| Member {
                         epoch: 0,
+                        subscribed: false,
                         warm: false,
                         terminal: false,
                         error: None,
@@ -498,11 +506,23 @@ impl Group {
         v["profile"] = json!(if opts.five { "l5" } else { "l1" });
         Ok(v)
     }
-    pub fn status(&self) -> Value {
+    pub fn status(&self, epochs: &[Option<u64>]) -> Value {
         let e = self.engine.lock().unwrap();
         let mut statuses = json!({});
         for (sym, s) in &e.streams {
+            // A disconnect can already be visible to the transport while the
+            // group worker is still processing events from the previous epoch.
+            let acknowledged: Vec<_> = s
+                .members
+                .iter()
+                .zip(epochs)
+                .zip(&e.names)
+                .filter_map(|((m, epoch), name)| {
+                    (m.subscribed && Some(m.epoch) == *epoch).then_some(name)
+                })
+                .collect();
             statuses[sym] = json!({"state":s.state,"seq":s.seq,"degraded":s.degraded,"last_issue":s.last_issue,
+                "acknowledged_sources":acknowledged,
                 "last_error":s.last_error,"pending":s.pending.len(),"revision":s.revision});
         }
         let mut queues = json!({});

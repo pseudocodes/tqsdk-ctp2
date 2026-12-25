@@ -16,7 +16,7 @@ from tqsdk import TqTimeoutError
 from tqsdk.diff import _get_obj
 
 from .account import Ctp2Error
-from .depth import Depth, _ensure, _symbols
+from .depth import Depth, _ensure, _subscription_deadline, _symbols
 from .libraries import md_library
 from .md_bridge import MdBridge, synchronous
 
@@ -163,26 +163,31 @@ class _View:
         else:
             self._requested.difference_update(rows)
 
-    def _ready(self, sym, status):
+    def _ready(self, sym, status, wait_for):
         depth = self._refs[sym]
         current = depth.revision == self._versions[sym]
         if current and depth.state == "error":
             raise Ctp2Error(f"{self.name} {sym}: {depth.last_error}")
         if self._kind == "sources" and status["phase"] == "error":
             raise Ctp2Error(status["last_error"])
-        if not (current and status["ready"] and depth.state == "live" and depth.seq):
+        if not (current and status["ready"]):
             return False
+        live = depth.state == "live" and depth.seq > 0
         if self._kind == "sources":
-            return depth.epoch == status["epoch"]
-        return status["symbols"].get(sym, {}).get("state") == "live"
+            return depth.epoch == status["epoch"] and (
+                live or (wait_for == "ack" and depth.state == "subscribed"))
+        stream = status["symbols"].get(sym, {})
+        if stream.get("revision") != depth.revision:
+            return False
+        if wait_for == "ack":
+            return depth.state != "pending" and bool(stream["acknowledged_sources"])
+        return live and stream["state"] == "live"
 
-    def sub_market_data(self, symbols, *, timeout=30):
-        """Subscribe and wait for one confirmed, merged snapshot per contract."""
+    def sub_market_data(self, symbols, *, timeout=30, wait_for="first_frame"):
+        """Wait for a live snapshot or, with wait_for="ack", one source ACK per contract."""
         bridge = self._active()
         api = bridge.api
-        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be positive and finite")
-        deadline = time.monotonic() + timeout
+        deadline = _subscription_deadline(timeout, wait_for)
         ordered = _symbols(symbols)
         unique = list(dict.fromkeys(ordered))
         new = [s for s in unique if s not in self._requested]
@@ -216,14 +221,15 @@ class _View:
             while True:
                 bridge.check()
                 status = self.native_status
-                pending = [s for s in unique if not self._ready(s, status)]
+                pending = [s for s in unique if not self._ready(s, status, wait_for)]
                 if not pending:
                     refs = [self._refs[s] for s in ordered]
                     return refs[0] if isinstance(symbols, str) else refs
                 left = deadline - time.monotonic()
                 if left <= 0:
                     issues = {s: status.get("symbols", {}).get(s, {}).get("last_issue") for s in pending}
-                    raise TqTimeoutError(f"{self.name} first frame timed out: {issues}")
+                    target = "subscription ack" if wait_for == "ack" else "first frame"
+                    raise TqTimeoutError(f"{self.name} {target} timed out: {issues}")
                 api.wait_update(deadline=time.time() + min(left, 0.25), _task=guard)
         except BaseException:
             if self._bridge:

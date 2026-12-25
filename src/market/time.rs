@@ -156,6 +156,16 @@ impl Spec {
                 return Err("ambiguous night calendar".into());
             }
         }
+        let mut night = periods("night")?;
+        // For a scheduled 21:00 night open, the matching minute belongs to
+        // the same session. Keep the calendar, day breaks and close unchanged.
+        if matches!(exchange, "SHFE" | "INE" | "DCE" | "CZCE") {
+            for (start, _) in &mut night {
+                if *start == 21 * 3600 {
+                    *start -= 60;
+                }
+            }
+        }
         Ok(Self {
             tick,
             dates,
@@ -165,7 +175,7 @@ impl Spec {
             czce: exchange == "CZCE",
             verified: data["verified"] == true,
             day: periods("day")?,
-            night: periods("night")?,
+            night,
             sessions,
             version: data["calendar_version"]
                 .as_str()
@@ -438,6 +448,68 @@ mod tests {
         let mut gf = spec("GFEX", "trading");
         gf.night.clear();
         assert!(gf.resolve(mon, mon, "21:00:00", 0, 20190902).is_none());
+    }
+
+    #[test]
+    fn friday_auction_match_uses_the_scheduled_night_only() {
+        let (fri, mon) = ("20261225", "20261228");
+        for (exchange, rule, trading, action, ms) in [
+            ("SHFE", "split", mon, fri, 500),
+            ("INE", "split", mon, fri, 500),
+            ("DCE", "trading", mon, mon, 8),
+            ("DCE", "trading", "", mon, 8),
+            ("CZCE", "natural", fri, fri, 0),
+        ] {
+            let mut s = Spec::parse(
+                &format!("{exchange}.option"),
+                &json!({
+                    "tick":0.01, "date_rule":rule, "day":[[32400,54000]],
+                    "night":[[75600,82800]], "sessions":{ "20261225":"20261228" }
+                }),
+            )
+            .unwrap();
+            let resolve = |time, ms| s.resolve(trading, action, time, ms, 20261228);
+            let opening = resolve("20:59:00", ms).unwrap();
+            assert_eq!(opening.0, 20261228);
+            assert_eq!(
+                datetime(opening.1),
+                format!("2026-12-25 20:59:00.{ms:03}000")
+            );
+            assert!(resolve("20:58:59", 999).is_none());
+            assert!(resolve("19:11:04", 0).is_none());
+            assert!(resolve("08:59:59", 999).is_none());
+            assert_eq!(
+                resolve("20:59:59", 999).unwrap().1 + 1,
+                resolve("21:00:00", 0).unwrap().1
+            );
+            assert!(resolve("23:00:01", 0).is_none());
+            s.sessions.clear();
+            assert!(s
+                .resolve(trading, action, "20:59:00", ms, 20261228)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn no_auction_extension_without_an_applicable_21h_open() {
+        for (exchange, night) in [
+            ("DCE", json!([])),
+            ("DCE", json!([[77400, 82800]])),
+            ("GFEX", json!([[75600, 82800]])),
+            ("CFFEX", json!([])),
+        ] {
+            let s = Spec::parse(
+                &format!("{exchange}.test"),
+                &json!({
+                    "tick":1, "date_rule":"trading", "day":[[32400,54000]],
+                    "night":night, "sessions":{"20261225":"20261228"}
+                }),
+            )
+            .unwrap();
+            assert!(s
+                .resolve("20261228", "20261228", "20:59:00", 0, 20261228)
+                .is_none());
+        }
     }
 
     #[test]

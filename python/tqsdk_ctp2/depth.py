@@ -12,7 +12,7 @@ from .symbols import ctp_symbol
 
 
 class Depth(Entity):
-    """Live MdApi snapshot for one account and one exchange-qualified contract.
+    """MdApi snapshot for one view and one exchange-qualified contract.
 
     Observe state and seq via TqApi.is_changing. A last snapshot can remain on
     the object after disconnection or unsubscribe. Only live denotes this stream.
@@ -27,6 +27,12 @@ class Depth(Entity):
         self.last_error = ""
         self.trading_day = self.action_day = self.update_time = self.datetime = ""
         self.update_millisec = self.received_at_ns = self.seq = self.epoch = self.revision = 0
+        self.source = self.session_day = self.event_date = ""
+        self.source_epoch = self.source_seq = 0
+        self.callback_ns = self.ready_ns = self.accepted_ns = 0
+        self.time_resolution = self.amount_mode = self.date_rule = self.calendar_version = ""
+        self.profile = ""
+        self.session_day_inferred = self.czce_zero_ms = self.provisional = self.degraded = False
         self.volume = 0
         for key in ("last_price", "open_interest", "pre_open_interest", "amount", "average_price_raw",
                     "open", "highest", "lowest", "close", "pre_close", "pre_settlement", "settlement",
@@ -36,6 +42,24 @@ class Depth(Entity):
             for level in range(1, 6):
                 self[f"{side}_price{level}"] = math.nan
                 self[f"{side}_volume{level}"] = 0
+
+
+def _depth_delta(depth, fields):
+    # A new subscription must not inherit the previous price or sequence
+    # on its bare ACK. Reconnects retain the same subscription revision.
+    row = {k: math.nan if v is None else v for k, v in fields.items()}
+    if (depth is not None and depth.seq and depth.revision != fields["revision"]
+            and fields.get("state") in ("pending", "subscribed", "error", "disconnected")):
+        return {**Depth(depth.symbol, depth), **row}
+    return row
+
+
+def _subscription_deadline(timeout, wait_for):
+    if wait_for not in ("first_frame", "ack"):
+        raise ValueError("wait_for must be 'first_frame' or 'ack'")
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
+    return time.monotonic() + timeout
 
 
 def _select(api, account):
@@ -103,12 +127,10 @@ def _ensure(api, symbols, deadline):
             raise ValueError("contract metadata exchange mismatch")
 
 
-def sub_market_data(api, symbols, account=None, *, timeout=30):
-    """Wait for MD confirmation and the first merged frame. Return Depth or a list in input order."""
+def sub_market_data(api, symbols, account=None, *, timeout=30, wait_for="first_frame"):
+    """Wait for a live Depth per contract, or only its CTP confirmation with wait_for="ack"."""
     acct = _select(api, account)
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be positive and finite")
-    deadline = time.monotonic() + timeout
+    deadline = _subscription_deadline(timeout, wait_for)
     ordered = _symbols(symbols)
     unique = list(dict.fromkeys(ordered))
     new = [sym for sym in unique if sym not in acct._md_requested]
@@ -131,15 +153,17 @@ def sub_market_data(api, symbols, account=None, *, timeout=30):
                 current = depth.revision == acct._md_versions[sym]
                 if current and depth.state == "error":
                     raise Ctp2Error(f"{sym}: {depth.last_error}")
-                if not (current and ready and depth.epoch == epoch
-                        and depth.state == "live" and depth.seq > 0):
+                observed = (depth.state == "live" and depth.seq > 0) or (
+                    wait_for == "ack" and depth.state == "subscribed")
+                if not (current and ready and depth.epoch == epoch and observed):
                     pending.append(sym)
             if not pending:
                 return refs[ordered[0]] if isinstance(symbols, str) else [refs[s] for s in ordered]
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 states = {s: refs[s].state for s in pending}
-                raise TqTimeoutError(f"CTP MD first frame timed out ({status['phase']}): {states}")
+                target = "subscription ack" if wait_for == "ack" else "first frame"
+                raise TqTimeoutError(f"CTP MD {target} timed out ({status['phase']}): {states}")
             api.wait_update(deadline=time.time() + min(0.25, remaining), _task=guard)
     except BaseException:
         if acct._running:
@@ -167,6 +191,7 @@ def drain_depth(acct):
             continue
         if fields["state"] == "error":
             acct._md_requested.discard(sym)
-        rows[sym] = {k: math.nan if v is None else v for k, v in fields.items()}
+        depth = acct._api._data.get("ctp2_depth", {}).get(acct._account_key, {}).get(sym)
+        rows[sym] = _depth_delta(depth, fields)
     if rows:
         acct._diffs.append({"ctp2_depth": {acct._account_key: rows}})

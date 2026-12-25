@@ -170,6 +170,29 @@ def test_native_subscribe_and_valuation(offline_account_api):
 
 
 @pytest.mark.parametrize("offline_account_api", ["md"], indirect=True)
+def test_account_ack_before_first_tick_and_retry(offline_account_api):
+    api, acct, feed = offline_account_api
+    sym = "CFFEX.IF2703"
+    with pytest.raises(ValueError, match="wait_for"):
+        api.sub_market_data(sym, wait_for="invalid")
+    d = api.sub_market_data(sym, wait_for="ack", account=acct, timeout=3)
+    assert d.state == "subscribed" and d.seq == 0 and math.isnan(d.last_price)
+    assert d.source == d.session_day == d.event_date == "" and not d.degraded
+    with pytest.raises(TqTimeoutError, match="first frame"):
+        api.sub_market_data(sym, timeout=.05)
+    assert acct._md_requested == {sym}
+    feed.md.md_tick(b"IF2703", b"10:00:03", 500, 105, b"20261211")
+    assert api.sub_market_data(sym, timeout=2) is d
+    assert d.state == "live" and d.last_price == 105
+    api.unsub_market_data(sym)
+    until(api, lambda: d.state == "unsubscribed")
+    assert api.sub_market_data(sym, wait_for="ack", timeout=2) is d
+    assert d.state == "subscribed" and d.seq == 0 and math.isnan(d.last_price)
+    with pytest.raises(Ctp2Error, match="42"):
+        api.sub_market_data("DCE.SP m2701&m2705", wait_for="ack", timeout=2)
+
+
+@pytest.mark.parametrize("offline_account_api", ["md"], indirect=True)
 def test_partial_failure_timeout_and_retry(offline_account_api):
     api, acct, feed = offline_account_api
     first = api.sub_market_data(SYMBOL)

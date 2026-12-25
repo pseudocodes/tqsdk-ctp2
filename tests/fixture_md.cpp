@@ -14,6 +14,37 @@ struct Slot {
     std::string flow;
 };
 static Slot slots[5];
+// An explicit login date selects manual replay, with no synthetic first tick.
+static std::string replay_day;
+extern "C" void md_replay_day(const char *day) {
+    assert(strlen(day) == 8);
+    replay_day = day;
+}
+extern "C" void md_replay_depth(int i, const char *id, const char *day, const char *action,
+                                const char *stamp, int ms, int volume, double turnover,
+                                double last, double pre, double oi, double bid, int bv,
+                                double ask, int av) {
+    std::lock_guard<std::mutex> guard(lock);
+    CThostFtdcDepthMarketDataField f{};
+    assert(i >= 1 && i <= 3 && slots[i].sink);
+    assert(strlen(id) < sizeof(f.InstrumentID) && strlen(day) < sizeof(f.TradingDay));
+    assert(strlen(action) < sizeof(f.ActionDay) && strlen(stamp) < sizeof(f.UpdateTime));
+    strcpy(f.InstrumentID, id);
+    strcpy(f.TradingDay, day);
+    strcpy(f.ActionDay, action);
+    strcpy(f.UpdateTime, stamp);
+    f.UpdateMillisec = ms;
+    f.Volume = volume;
+    f.Turnover = turnover;
+    f.LastPrice = last;
+    f.PreSettlementPrice = pre;
+    f.OpenInterest = oi;
+    f.BidPrice1 = bid;
+    f.BidVolume1 = bv;
+    f.AskPrice1 = ask;
+    f.AskVolume1 = av;
+    slots[i].sink->OnRtnDepthMarketData(&f);
+}
 static std::string &flow = slots[0].flow;
 extern "C" const char *md_flow_path() { return flow.c_str(); }
 static auto &sink = slots[0].sink;
@@ -127,7 +158,7 @@ public:
                (slot != &slots[0] && !p->UserProductInfo[0]));
         ++slot->counts[0];
         CThostFtdcRspUserLoginField login{};
-        strcpy(login.TradingDay,"20261211");
+        strcpy(login.TradingDay,GetTradingDay());
         CThostFtdcRspInfoField err{};
         err.ErrorID = deny ? 3 : 0;
         spi->OnRspUserLogin(&login,&err,0,true);
@@ -146,10 +177,11 @@ public:
             CThostFtdcRspInfoField err{};
             if (!strcmp(id,"SP m2701&m2705")) err.ErrorID = 42;
             // A frame may race the acknowledgement.
-            if (!strcmp(id, "m2705")) send(*slot, id,"10:00:02",100,102,"20261211");
+            if (replay_day.empty() && !strcmp(id, "m2705")) send(*slot, id,"10:00:02",100,102,"20261211");
             // Model a segmented response. The next segment can have no
             // trailing marker, and the request ID stays zero throughout.
             spi->OnRspSubMarketData(&item,&err,0,slot == &slots[3] ? i == 0 : i+1 == n);
+            if (!replay_day.empty()) continue;
             if (!strcmp(id, "eg2705")) {
                 send(*slot, id,"22:59:59",880,102,slot == &slots[2] ? "" : "20261211");
                 continue;
@@ -175,7 +207,7 @@ public:
         return 0;
     }
     int Join() override {return 0;}
-    const char *GetTradingDay() override {return "20261211";}
+    const char *GetTradingDay() override {return replay_day.empty() ? "20261211" : replay_day.c_str();}
     void RegisterNameServer(char *) override {abort();}
     void RegisterFensUserInfo(CThostFtdcFensUserInfoField *) override {abort();}
     int SubscribeForQuoteRsp(char **, int) override {abort();}

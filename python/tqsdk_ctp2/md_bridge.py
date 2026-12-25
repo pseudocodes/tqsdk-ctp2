@@ -7,6 +7,7 @@ from itertools import count
 from tqsdk import TqApi, TqChan, __version__
 
 from .account import Ctp2Error
+from .depth import _depth_delta
 
 _UP = object()
 _WAKE = object()
@@ -94,7 +95,7 @@ class MdBridge:
                         continue
                     if sym not in view._requested and fields.get("state") != "unsubscribed":
                         continue
-                    row = {k: float("nan") if v is None else v for k, v in fields.items()}
+                    row = _depth_delta(view._refs.get(sym), fields)
                     rows.setdefault(view._kind, {}).setdefault(key, {})[sym] = row
         except Exception as exc:
             self.failure = f"MD drain failed: {type(exc).__name__}"

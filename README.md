@@ -215,7 +215,7 @@ print("并列", stats["ties"], "次")
 | 接口或选项 | 使用说明 |
 | --- | --- |
 | `attach(api)`、`detach()` | 单源和组都支持。退出 `with TqApi(...)` 时自动清理。一个源同时最多属于一个活动组 |
-| `sub_market_data(symbols)`、`unsub_market_data(symbols)` | 单源和组可分别订阅同一合约，退订其中一个不影响另一个 |
+| `sub_market_data(symbols)`、`unsub_market_data(symbols)` | 默认 `wait_for="first_frame"` 等待首帧，开盘前可用 `wait_for="ack"` 只等订阅确认。单源和组可共享底层订阅 |
 | `get_depth(symbol)` | 读取已创建的活引用。未订阅过或首次提交前校验失败的合约抛 `KeyError`。已提交后首帧超时会保留引用，重订时复用 |
 | `md_a.read_frames()` | 读取 A 合并展示前的有效帧。创建源时需设置 `capture_capacity` 为 1–65536，默认 0 表示关闭记录 |
 | `group.read_slices(symbol)` | 读取已结算切片的明细。与 `read_frames()` 分别维护游标 |
@@ -223,6 +223,24 @@ print("并列", stats["ties"], "次")
 | `TqMdGroup` 选项 | `profile="l1"` 比较一档，`"l5"` 比较五档。`match_window_ms=100` 控制匹配窗口，`tie_us=0` 只把回调时间相同的源视为并列 |
 
 分页读取时，首次调用省略 `after`，随后将上一页的 `page.next_cursor` 作为 `after` 传入。`page.rows` 是本页记录，`page.lost` 是被覆盖的未读记录数。`limit` 默认 100，范围 1–2048。组重新订阅后重置切片游标。
+
+### 开盘前订阅
+
+在上面的实盘示例中，挂载组后可以先等前置确认。确认和首帧可能在同一次 `wait_update()` 中到达，因此返回时也要检查一次状态。
+
+```python
+depth = group.sub_market_data(symbol, wait_for="ack", timeout=10)
+print("已确认的来源", group.native_status["symbols"][symbol]["acknowledged_sources"])
+while depth.state != "live":
+    if depth.state == "error":
+        raise RuntimeError(depth.last_error)
+    api.wait_update()
+print(depth.datetime, depth.bid_price1, depth.ask_price1)
+```
+
+`md.sub_market_data()`、`group.sub_market_data()` 和启用账户行情后的 `api.sub_market_data()` 都支持这两个等待选项。批量订阅逐合约等待，组内每个合约至少有一路确认即可返回。首次确认后尚无行情时，`state` 为 `"subscribed"`，`seq` 为 0，价格为 NaN。之后也可用默认模式再订阅同一合约，等待同一引用进入 `live`。
+
+上期所、能源中心、大商所和郑商所在合约夜盘从 21:00 开始且日历有效时，独立行情可识别 20:59 的集合竞价撮合快照。零成交快照也可能有最新价或单边挂单。前置可能在订阅时补发旧快照，请结合 `datetime` 判断行情新鲜度。
 
 ## 使用约束
 

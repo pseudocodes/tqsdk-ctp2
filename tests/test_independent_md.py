@@ -1,9 +1,11 @@
 """Actual TqApi and MdApi ABI, with no remote authentication or market data."""
+import csv
 import ctypes
 import math
 import sys
 import time
 from datetime import date, datetime
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
@@ -50,13 +52,19 @@ def source(lib, i, **kwargs):
 
 
 @pytest.fixture
-def connect(monkeypatch):
+def extra_quotes():
+    return {}
+
+
+@pytest.fixture
+def connect(monkeypatch, extra_quotes):
     async def market(self, api, url, requests, replies):
         quotes = {s: dict(exchange_id=s.split(".")[0], instrument_id=s, ins_class="FUTURE",
                           price_tick=1, volume_multiple=10, commission=1, margin=30,
                           trading_time={"day": [["09:00:00", "15:00:00"]],
                                         "night": [["21:00:00", "23:00:00"]]})
                   for s in (SYMBOL, OTHER, CZCE, GFEX, "CFFEX.IF2703", "DCE.eg2705", "DCE.SP m2701&m2705")}
+        quotes.update(extra_quotes)
         await replies.send({"aid": "rtn_data", "data": [
             {"mdhis_more_data": False, "quotes": quotes}]})
         async for request in requests:
@@ -85,6 +93,191 @@ def until(check, api=None, timeout=4):
             time.sleep(.005)
         else:
             api.wait_update(deadline=time.time() + .05)
+
+
+@pytest.fixture
+def night_replay(wire, extra_quotes):
+    """L1 fields captured on Fri Dec 25, including the three different front clocks."""
+    with Path(__file__).with_name("auction_20261225.csv").open(newline="") as data:
+        rows = list(csv.DictReader(data))
+    for r in rows:
+        sym = r["symbol"]
+        # The fixture uses a common fine tick to isolate session and slice logic.
+        extra_quotes[sym] = dict(exchange_id=sym.split(".")[0], instrument_id=sym,
+                                 ins_class="FUTURE" if sym == "CZCE.MA705" else "OPTION",
+                                 price_tick=.01, volume_multiple=10, commission=1, margin=30,
+                                 trading_time={"day": [["09:00:00", "15:00:00"]],
+                                               "night": [["21:00:00", r["night_end"]]]})
+    s, i, d = ctypes.c_char_p, ctypes.c_int, ctypes.c_double
+    wire.md_replay_day.argtypes = [s]
+    wire.md_replay_day.restype = wire.md_replay_depth.restype = None
+    wire.md_replay_depth.argtypes = [i, s, s, s, s, i, i, d, d, d, d, d, i, d, i]
+    wire.md_replay_day(b"20261228")
+    ids = {"HY": 1, "ZXJT": 2, "XZ": 3}
+    feeds = [TqCtpMd("offline", "example", "9999", f"tcp://source{idx}:1", name=name,
+                     md_library_path=wire._name, night_sessions={"20261225": "20261228"},
+                     capture_capacity=128) for name, idx in ids.items()]
+
+    def replay(r):
+        wire.md_replay_depth(ids[r["source"]], r["symbol"].split(".")[1].encode(),
+                             r["trading_day"].encode(), r["action_day"].encode(),
+                             r["update_time"].encode(), int(r["update_millisec"]), int(r["volume"]),
+                             float(r["amount"]), float(r["last_price"]), float(r["pre_settlement"]),
+                             float(r["open_interest"]), float(r["bid_price1"] or sys.float_info.max),
+                             int(r["bid_volume1"]), float(r["ask_price1"] or sys.float_info.max),
+                             int(r["ask_volume1"]))
+
+    return rows, feeds, replay
+
+
+def test_night_auction_three_front_snapshots(connect, night_replay):
+    rows, feeds, replay = night_replay
+    options = [r for r in rows if r["symbol"] != "CZCE.MA705"]
+    symbols = sorted({r["symbol"] for r in options})
+    assert len(options) == 102 and len(symbols) == 34
+    with connect(TqSim()) as api:
+        g = TqMdGroup(feeds, name="opening").attach(api)
+        refs = g.sub_market_data(symbols, wait_for="ack", timeout=3)
+        assert all(d.state == "subscribed" and d.seq == 0 for d in refs)
+        until(lambda: all(len(s["acknowledged_sources"]) == 3 for s in g.native_status["symbols"].values()))
+        # Deliver XZ first to exercise the 20:59 -> 21:00 transition. The
+        # subscription snapshots give no evidence of actual auction latency.
+        for r in options:
+            if r["source"] == "XZ":
+                replay(r)
+        until(lambda: sum(d.state == "live" for d in refs) == 33, api)
+        old = g.get_depth("CZCE.OI709C8200")
+        assert old.seq == 0 and old.state == "subscribed"
+        for r in options:
+            if r["source"] != "XZ":
+                replay(r)
+        assert g.sub_market_data(symbols, timeout=3) == refs
+        until(lambda: all(d.datetime.startswith("2026-12-25 21:") for d in refs
+                          if d.exchange_id in ("SHFE", "INE")), api)
+        assert all(d.session_day == "20261228" and d.event_date == "20261225" for d in refs)
+        assert sum(d.update_time == "20:59:00" for d in refs) == 13
+        assert all(d.seq == 1 for d in refs if d.exchange_id in ("CZCE", "DCE"))
+        assert old.source in ("HY", "ZXJT") and old.update_millisec == 0
+        iron = g.get_depth("DCE.i2702-C-920")
+        assert iron.source == "XZ" and iron.trading_day == "" and iron.session_day_inferred
+        assert iron.datetime == "2026-12-25 20:59:00.008000" and iron.ask_volume1 == 18
+        copper = g.get_depth("INE.bc2703C73000")
+        assert copper.datetime == "2026-12-25 21:00:00.500000" and copper.seq == 2
+        assert copper.volume == 0 and copper.bid_volume1 == 1
+        until(lambda: all(s.read_frames(limit=128).latest == 34 for s in feeds))
+        captured = [f for s in feeds for f in s.read_frames(limit=128).rows]
+        matching = [f for f in captured if f.update_time == "20:59:00"]
+        assert len(matching) == 59
+        assert all(f.session_day == "20261228" and f.event_date == "20261225"
+                   and f.volume == f.amount == 0 and f.last_price == f.pre_settlement for f in matching)
+        assert sum(f.bid_volume1 == f.ask_volume1 == 0 for f in matching) == 14
+        assert [f.update_time for f in captured if not f.session_day] == ["19:11:04"]
+
+
+def test_czce_live_same_second_replay(connect, night_replay):
+    rows, feeds, replay = night_replay
+    sym = "CZCE.MA705"
+    by_source = [[r for r in rows if r["symbol"] == sym and r["source"] == s.name] for s in feeds]
+    assert all(len(series) == 5 for series in by_source)
+    with connect(TqSim()) as api:
+        g = TqMdGroup(feeds, name="same-second", match_window_ms=300).attach(api)
+        depth = g.sub_market_data(sym, wait_for="ack", timeout=3)
+        until(lambda: len(g.native_status["symbols"][sym]["acknowledged_sources"]) == 3)
+        for index, (volume, bid_size) in enumerate([(75770, 51), (75770, 55), (75770, 63),
+                                                   (75771, 77), (75776, 72)]):
+            # Reproduce each source's order. HY leads the two 22:01:18 books.
+            replay(by_source[0][index])
+            until(lambda: depth.seq == index + 1, api)
+            for other in by_source[1:]:
+                replay(other[index])
+            if index == 0:
+                until(lambda: not depth.degraded, api)
+            assert depth.czce_zero_ms and depth.update_millisec == 0
+            assert (depth.volume, depth.bid_volume1) == (volume, bid_size)
+        until(lambda: g.get_latency_stats(sym)["closed"] == 4)
+        assert [r.status for r in g.read_slices(sym).rows] == [
+            "ineligible", "conflict", "matched", "matched"]
+        assert depth.seq == 5
+
+
+def test_night_auction_does_not_reset_progress_at_2100(connect, night_replay):
+    rows, feeds, replay = night_replay
+    sym = "CZCE.MA705"
+    # Synthetic boundaries around the opening volumes observed in MA705 history.
+    frame = next(r for r in rows if r["symbol"] == sym)
+    with connect(TqSim()) as api:
+        g = TqMdGroup(feeds, name="opening-progress").attach(api)
+        d = g.sub_market_data(sym, wait_for="ack", timeout=3)
+        until(lambda: len(g.native_status["symbols"][sym]["acknowledged_sources"]) == 3)
+        replay(dict(frame, update_time="20:58:59", volume=0, amount=0))
+        until(lambda: g.native_status["symbols"][sym]["last_issue"] == "unresolved_session", api)
+        assert d.seq == 0
+        replay(dict(frame, update_time="20:59:00", volume=208, amount=6198400, last_price=2980))
+        until(lambda: d.seq == 1, api)
+        assert d.session_day == "20261228" and d.volume == 208
+        replay(dict(frame, update_time="21:00:00", volume=207, amount=6198400))
+        until(lambda: g.native_status["symbols"][sym]["last_issue"] == "counter_regression", api)
+        assert d.seq == 1 and d.volume == 208
+        replay(dict(frame, update_time="21:00:00", volume=659, amount=19618430, last_price=2977))
+        until(lambda: d.seq == 2, api)
+        assert d.volume == 659 and d.session_day == "20261228"
+
+
+def test_wait_for_ack_shared_wire_and_resubscription(connect, wire):
+    with connect(TqSim()) as api:
+        a, b = source(wire, 1).attach(api), source(wire, 2)
+        with pytest.raises(ValueError, match="wait_for"):
+            a.sub_market_data(QUIET, wait_for="login")
+        raw = a.sub_market_data(QUIET, wait_for="ack", timeout=2)
+        assert raw.state == "subscribed" and raw.seq == 0 and math.isnan(raw.last_price)
+        assert raw.source == raw.session_day == raw.event_date == raw.profile == ""
+        assert raw.time_resolution == raw.amount_mode == raw.date_rule == raw.calendar_version == ""
+        assert raw.source_epoch == raw.source_seq == raw.callback_ns == raw.ready_ns == raw.accepted_ns == 0
+        assert not any((raw.session_day_inferred, raw.czce_zero_ms, raw.provisional, raw.degraded))
+        # Join an existing wire in both directions without a new frame or a second CTP request.
+        g = TqMdGroup([a, b], name="shared-ack").attach(api)
+        refs = g.sub_market_data([QUIET, QUIET], wait_for="ack", timeout=2)
+        depth = refs[0]
+        assert refs[1] is depth and depth.state == "subscribed" and depth.seq == 0
+        until(lambda: g.native_status["symbols"][QUIET]["acknowledged_sources"] == ["S1", "S2"])
+        peer = b.sub_market_data(QUIET, wait_for="ack", timeout=2)
+        assert peer.state == "subscribed" and wire.source_count(1, 1) == wire.source_count(2, 1) == 1
+        assert g.get_latency_stats(QUIET)["opened"] == 0
+        with pytest.raises(TqTimeoutError, match="first frame"):
+            g.sub_market_data(QUIET, timeout=.05)
+        assert g.native_status["subscriptions"] == 1
+        for i in (1, 2):
+            tick(wire, i, 100, 130, symbol=QUIET)
+        assert g.sub_market_data(QUIET, wait_for="first_frame", timeout=2) is depth
+        until(lambda: raw.seq == peer.seq == depth.seq == 1, api)
+        revision = raw.revision
+        a.unsub_market_data(QUIET)
+        again = a.sub_market_data(QUIET, wait_for="ack", timeout=2)
+        assert again is raw and raw.revision > revision and raw.state == "subscribed"
+        assert raw.seq == raw.source_seq == 0 and math.isnan(raw.last_price)
+        assert wire.source_count(1, 1) == 1 and depth.state == "live"
+
+
+def test_ack_requires_each_contract_and_handles_degraded_group(connect, wire):
+    with connect(TqSim()) as api:
+        a, b = source(wire, 1), source(wire, 3).attach(api)
+        # Source 3 has logged in, but withholds the ACK for IF2703.
+        live = b.sub_market_data(SYMBOL, timeout=3)
+        with pytest.raises(TqTimeoutError, match="subscription ack"):
+            b.sub_market_data([SYMBOL, OTHER, QUIET], wait_for="ack", timeout=.2)
+        assert b.native_status["subscriptions"] == 1 and live.state == "live"
+        wire.acknowledge_if2703()
+        until(lambda: b.native_status["unsub_acks"] == 2)
+        g = TqMdGroup([a, b], name="one-ack").attach(api)
+        depth = g.sub_market_data(QUIET, wait_for="ack", timeout=2)
+        assert depth.state == "subscribed" and depth.seq == 0
+        assert g.native_status["symbols"][QUIET]["acknowledged_sources"] == ["S1"]
+        until(lambda: wire.source_count(3, 1) == 4)
+        wire.acknowledge_if2703()
+        until(lambda: g.native_status["symbols"][QUIET]["acknowledged_sources"] == ["S1", "S3"])
+        with pytest.raises(Ctp2Error, match="42"):
+            g.sub_market_data([QUIET, "DCE.SP m2701&m2705"], wait_for="ack", timeout=2)
+        assert g.native_status["subscriptions"] == 1
 
 
 def test_attach_after_timeout_and_keep_sim_isolated(connect, wire):
