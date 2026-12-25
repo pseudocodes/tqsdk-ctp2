@@ -58,6 +58,10 @@ def extra_quotes():
 
 @pytest.fixture
 def connect(monkeypatch, extra_quotes):
+    def open_api(account):
+        return TqApi(account=account, auth=auth, _md_url="ws://offline",
+                     debug=False, disable_print=True)
+
     async def market(self, api, url, requests, replies):
         quotes = {s: dict(exchange_id=s.split(".")[0], instrument_id=s, ins_class="FUTURE",
                           price_tick=1, volume_multiple=10, commission=1, margin=30,
@@ -65,13 +69,17 @@ def connect(monkeypatch, extra_quotes):
                                         "night": [["21:00:00", "23:00:00"]]})
                   for s in (SYMBOL, OTHER, CZCE, GFEX, "CFFEX.IF2703", "DCE.eg2705", "DCE.SP m2701&m2705")}
         quotes.update(extra_quotes)
+
+        def send_quote(stamp):
+            row = dict(datetime=stamp, last_price=100, ask_price1=101, bid_price1=99)
+            replies.send_nowait({"aid": "rtn_data", "data": [{"quotes": {SYMBOL: row}}]})
+
+        open_api.send_quote = send_quote
         await replies.send({"aid": "rtn_data", "data": [
             {"mdhis_more_data": False, "quotes": quotes}]})
         async for request in requests:
             if request["aid"] == "subscribe_quote":
-                row = dict(datetime="2026-12-11 10:00:00.000000", last_price=100,
-                           ask_price1=101, bid_price1=99)
-                await replies.send({"aid": "rtn_data", "data": [{"quotes": {SYMBOL: row}}]})
+                send_quote("2026-12-11 10:00:00.000000")
 
     auth = TqAuth("offline", "offline")
     monkeypatch.setattr(auth, "login", lambda: None)
@@ -81,8 +89,7 @@ def connect(monkeypatch, extra_quotes):
     monkeypatch.setitem(sys.modules, "tqsdk.changelog_notification", ModuleType("fixture"))
     with patch("requests.sessions.Session.request", side_effect=AssertionError("unexpected HTTP")), \
             patch.object(TqCtp2, "_open", side_effect=AssertionError("unexpected TD")):
-        yield lambda account: TqApi(account=account, auth=auth, _md_url="ws://offline",
-                                    debug=False, disable_print=True)
+        yield open_api
 
 
 def until(check, api=None, timeout=4):
@@ -296,13 +303,20 @@ def test_attach_after_timeout_and_keep_sim_isolated(connect, wire):
         assert not hasattr(api, "sub_market_data")
         quote = api.get_quote(SYMBOL)
         order = api.insert_order(SYMBOL, "BUY", "OPEN", 1, limit_price=100, account=b)
+        until(lambda: b.get_account().frozen_margin == 30, api)
         tick(wire, 1, 0, 124, ask=90)
         until(lambda: b.get_account().frozen_margin == 30 and depth.ask_price1 == 90, api)
         assert order.status == "ALIVE" and quote.ask_price1 == 101
         assert not api.get_order(account=a) and not api.get_trade(account=b)
         api.cancel_order(order, account=b)
-        until(lambda: order.status == "FINISHED", api)
-        assert order.volume_left == 1
+        # A depth update can leave the upstream peek outstanding. TqSim
+        # processes cancels asynchronously and flushes on its next market event.
+        api.wait_update(deadline=time.time() + .05)
+        stamp = "2026-12-11 10:00:04.000000"
+        connect.send_quote(stamp)
+        until(lambda: order.status == "FINISHED" and quote.datetime == stamp, api)
+        assert order.volume_left == 1 and b.get_account().frozen_margin == 0
+        assert quote.ask_price1 == 101 and depth.ask_price1 == 90 and not api.get_trade(account=b)
         md.detach()
         until(lambda: depth.state == "unsubscribed", api)
         assert wire.source_count(1, 3) == 1
