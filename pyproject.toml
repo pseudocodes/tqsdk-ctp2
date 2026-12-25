@@ -17,7 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = ["tqsdk==3.10.6"]
-description = "Native CTP account and order execution for TqSdk"
+description = "TqSdk 的原生 CTP 扩展，支持期货与期权交易、资金和持仓查询、独立深度行情订阅及多源行情聚合。"
 [project.urls]
 Repository = "https://github.com/pseudocodes/tqsdk-ctp2"
 Issues = "https://github.com/pseudocodes/tqsdk-ctp2/issues"

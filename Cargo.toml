@@ -1,9 +1,9 @@
 [package]
 name = "tqsdk-ctp2"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Native CTP account and order execution for TqSdk"
+description = "TqSdk 的原生 CTP 扩展，支持期货与期权交易、资金和持仓查询、独立深度行情订阅及多源行情聚合。"
 repository = "https://github.com/pseudocodes/tqsdk-ctp2"
 [lib]
 name = "_native"
